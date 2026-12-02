@@ -168,6 +168,46 @@ def test_parse_remaining_new_and_legacy_format() -> None:
     assert dg.parse_remaining("你好") is None
 
 
+# 2026-12-02 起天空小秘 /info 的真实回复（线上原样抓取，勿改写成别的形状）
+_INFO_REPLY_SHARED = (
+    "𝐲𝐲𝐧𝐞𝐝𝟐𝟓𝟎𝟏 · 💎 · 🥇 · 🥈\n"
+    "绑定状态: 🔗 已绑定\n"
+    "当前银元: 7.62W\n"
+    "今日收入: 2.57W\n"
+    "今日支出: 2.28W\n"
+    "今日净收入: 2,868\n"
+    "当前时段剩余掉落: 共享 1 / 4 次（聊天和游戏）\n"
+    "免费抽奖次数: 4（今日随机掉落累计 8,438 / 2000，上限 5 次）\n"
+    "勋章时长: 💎205天 · 🥇286天 · 🥈290天 · 🥉363天 · 🤙363天"
+)
+
+
+def test_parse_remaining_shared_pool_format() -> None:
+    """2026-12-02 格式：聊天与游戏合并成共享池「共享 N / M 次（聊天和游戏）」，取斜杠前剩余数。"""
+    assert dg.parse_remaining(_INFO_REPLY_SHARED) == 1
+    assert dg.parse_remaining("当前时段剩余掉落: 共享 0 / 4 次（聊天和游戏）") == 0
+    assert dg.parse_remaining("当前时段剩余掉落：共享 4 / 4 次（聊天和游戏）") == 4
+    # 全角数字/无空格变体同样要认（\d 覆盖 Unicode 十进制数字）
+    assert dg.parse_remaining("当前时段剩余掉落: 共享3/4次（聊天和游戏）") == 3
+    assert dg.parse_remaining("当前时段剩余掉落：共享０/４次（聊天和游戏）") == 0
+
+
+async def test_apply_reply_shared_pool_pauses_and_resumes() -> None:
+    """共享池格式下暂停/恢复状态机与旧格式一致：0 暂停、回升恢复，翻转各通知一次。"""
+    ctx = _GuardCtx()
+    assert await dg.apply_reply(ctx, "当前时段剩余掉落: 共享 0 / 4 次（聊天和游戏）") is True
+    assert ctx.kv.get(dg._KV_REMAINING) == 0
+    assert dg.paused(ctx) is True
+    assert len(ctx.notifications) == 1 and "配额已满" in ctx.notifications[0]
+    # 状态不变不重复通知
+    await dg.apply_reply(ctx, "当前时段剩余掉落: 共享 0 / 4 次（聊天和游戏）")
+    assert len(ctx.notifications) == 1
+    # 整点后回升 → 恢复并通知
+    await dg.apply_reply(ctx, "当前时段剩余掉落: 共享 4 / 4 次（聊天和游戏）")
+    assert dg.paused(ctx) is False
+    assert len(ctx.notifications) == 2 and "恢复" in ctx.notifications[1]
+
+
 @pytest.mark.asyncio
 async def test_apply_reply_toggles_pause_and_notifies_once() -> None:
     ctx = _GuardCtx()

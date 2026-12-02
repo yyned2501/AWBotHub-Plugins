@@ -27,9 +27,13 @@ from __future__ import annotations
 import re
 import time
 
-# /info 回复里的配额行。新格式（2026-08-19 实测）把配额拆成两类：
-#   当前时段剩余掉落: 聊天 3 · 游戏 0
-# 游戏参与只消耗「游戏」配额；旧格式为纯数字，兼容回退。
+# /info 回复里的配额行，格式演进过三代，全部兼容：
+#   2026-08-19：当前时段剩余掉落: 聊天 3 · 游戏 0        —— 拆分聊天/游戏，只认「游戏」
+#   2026-12-02：当前时段剩余掉落: 共享 1 / 4 次（聊天和游戏） —— 合并成共享池，斜杠前是剩余、后是上限
+#   更早：      当前时段剩余掉落: 2                        —— 纯数字
+# 共享池口径下「聊天和游戏」共用一个余量，守卫仍只关心「还能不能拿到掉落」，
+# 因此直接取斜杠前的剩余数；数字为 0 即视为配额已满。
+_INFO_SHARED_RE = re.compile(r"当前时段剩余掉落[:：]\s*共享\s*(\d+)\s*/\s*\d+\s*次")
 _INFO_GAME_RE = re.compile(r"当前时段剩余掉落[:：]\s*聊天\s*\d+\s*·\s*游戏\s*(\d+)")
 _INFO_LEGACY_RE = re.compile(r"当前时段剩余掉落[:：]\s*(\d+)")
 
@@ -95,12 +99,15 @@ def paused(ctx: object) -> bool:
 
 
 def parse_remaining(text: str) -> int | None:
-    """从 /info 回复解析本时段剩余「游戏」掉落配额；无法解析返回 None。"""
-    m = _INFO_GAME_RE.search(text)
-    if m:
-        return int(m.group(1))
-    m = _INFO_LEGACY_RE.search(text)
-    return int(m.group(1)) if m else None
+    """从 /info 回复解析本时段剩余掉落配额；无法解析返回 None。
+
+    匹配顺序按格式新旧倒序：共享池（最新）→ 聊天/游戏分列 → 纯数字。
+    """
+    for pattern in (_INFO_SHARED_RE, _INFO_GAME_RE, _INFO_LEGACY_RE):
+        m = pattern.search(text)
+        if m:
+            return int(m.group(1))
+    return None
 
 
 async def apply_reply(ctx: object, text: str, announce: bool = True) -> bool:

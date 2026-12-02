@@ -1,5 +1,5 @@
 # =============================================================================
-# AWBotHub 插件：天空游戏 (skyGame) v1.30.0
+# AWBotHub 插件：天空游戏 (skyGame) v1.30.1
 #
 # 天空系列游戏的统一入口：Vue 配置界面左侧按游戏分组，各游戏逻辑拆到
 # games/ 子模块，互不干扰。当前收录：
@@ -33,7 +33,7 @@ from .games import hdsky_auth, kv_facade
 __plugin__ = {
     "name": "天空游戏",
     "id": "skyGame",
-    "version": "1.30.0",
+    "version": "1.30.1",
     "author": "Yy",
     "description": "天空系列游戏统一入口：炸金花/养马/十点半自动参与、幸运轮盘免费抽奖、刮刮乐掉落兜底。",
     "icon": "https://raw.githubusercontent.com/yyned2501/AWBotHub-Plugins/main/icons/skyGame.svg",
@@ -684,6 +684,10 @@ __plugin__ = {
         },
     },
     "changelog": (
+        "v1.30.1 修复：\n"
+        "- 天空小秘 /info 回复改版为「当前时段剩余掉落: 共享 1 / 4 次（聊天和游戏）」（聊天与游戏合并成\n"
+        "  共享池、斜杠后是上限），旧正则只认「聊天 N · 游戏 N」导致掉落守卫永远解析不到数字、\n"
+        "  配额满时也不再暂停十点半/炸金花；现按格式新旧倒序匹配：共享池 → 聊天/游戏分列 → 纯数字；\n"
         "v1.30.0 新增：\n"
         "- 并入天空刮奖，改走门户刮刮乐 API（不再依赖 TG 群发 /scratch 与点内联按钮）：\n"
         "  GET/POST /api/portal/scratch 的 start/reveal/abandon，开卡免费、逐格结算、回本即放弃；\n"
