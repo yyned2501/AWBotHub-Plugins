@@ -32,6 +32,7 @@ const DEFAULTS = {
   horse_poll_interval: 120,
   horse_feed_type: 'fine',
   horse_feed_threshold: 60,
+  horse_allow_divine_feed: false,
   horse_auto_walk: true,
   horse_auto_match_race: true,
   horse_race_min_stamina: 30,
@@ -306,9 +307,14 @@ async function renewNow() {
               <div class="fld">
                 <span class="lbl">体力阈值</span>
                 <input v-model.number="cfg.horse_feed_threshold" class="inp" type="number" min="0" max="100" step="5" />
-                <span class="help">体力低于此值才喂；优先配置草料，普通草冷却/额度用尽才喂仙草</span>
+                <span class="help">体力低于此值才喂；优先配置草料，普通草冷却/额度用尽才考虑仙草（需开启下方仙草开关）</span>
               </div>
             </div>
+            <label class="row switch">
+              <input v-model="cfg.horse_allow_divine_feed" type="checkbox" />
+              <span>允许花仙草（1000银元/个）</span>
+            </label>
+            <span class="help" style="margin-top:-4px">关闭后任何场景都不喂仙草：玩家赛体力不足直接跳过（不补体力不报名）、普通草用尽不退回仙草、草料选仙草时回落精草。仙草只换一次参赛机会，期望收益几十银元，长期必亏</span>
           </section>
 
           <section class="card">
@@ -326,7 +332,7 @@ async function renewNow() {
             <div class="fld">
               <span class="lbl">参赛最低体力</span>
               <input v-model.number="cfg.horse_race_min_stamina" class="inp" type="number" min="0" max="100" step="5" />
-              <span class="help">体力不够时喂一个仙草(+50)立即参赛（仙草每日 3 次）</span>
+              <span class="help">体力低于此值不参赛；开启仙草开关时喂一个仙草(+50)立即参赛，关闭则跳过等体力恢复</span>
             </div>
             <label class="row switch">
               <input v-model="cfg.horse_auto_official_race" type="checkbox" />

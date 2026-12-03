@@ -1,5 +1,5 @@
 # =============================================================================
-# AWBotHub 插件：天空游戏 (skyGame) v1.30.2
+# AWBotHub 插件：天空游戏 (skyGame) v1.30.3
 #
 # 天空系列游戏的统一入口：Vue 配置界面左侧按游戏分组，各游戏逻辑拆到
 # games/ 子模块，互不干扰。当前收录：
@@ -33,7 +33,7 @@ from .games import hdsky_auth, kv_facade
 __plugin__ = {
     "name": "天空游戏",
     "id": "skyGame",
-    "version": "1.30.2",
+    "version": "1.30.3",
     "author": "Yy",
     "description": "天空系列游戏统一入口：炸金花/养马/十点半自动参与、幸运轮盘免费抽奖、刮刮乐掉落兜底。",
     "icon": "https://raw.githubusercontent.com/yyned2501/AWBotHub-Plugins/main/icons/skyGame.svg",
@@ -694,6 +694,10 @@ __plugin__ = {
         },
     },
     "changelog": (
+        "v1.30.3 修复：\n"
+        "- 补齐自定义 Vue 配置页的仙草开关控件（v1.30.2 只加了后端 schema，skyGame 的配置页是\n"
+        "  frontend/src/Config.vue 硬编码渲染，不读 schema，所以面板上看不到该开关）；\n"
+        "- 同步更新「体力阈值」「参赛最低体力」两处说明文案；\n"
         "v1.30.2 新增「允许花仙草」开关（默认关闭）：\n"
         "- 关闭后任何场景都不喂仙草：玩家赛体力不足直接跳过（不补体力也不报名）、日常喂食普通草用尽后\n"
         "  不再退回仙草、喂食草料选「仙草」时自动回落精草；\n"
