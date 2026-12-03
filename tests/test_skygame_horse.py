@@ -11,6 +11,9 @@ import pytest
 
 from plugins_v2.skyGame.games.horse import _care_once, _format_feed_table, _format_walk_table, _is_cooldown, _remain_ms
 
+# 允许仙草：这些用例验证「允许花仙草」时的补体力/兜底路径；默认关闭见 _DIVINE_OFF 用例
+_DIVINE_ON = {"horse_allow_divine_feed": True}
+
 
 def _now_ms() -> int:
     return int(datetime.datetime.now().timestamp() * 1000)
@@ -358,7 +361,7 @@ async def test_match_race_feeds_divine_then_joins_immediately() -> None:
     join_ok = {"ok": True, "result": {"ok": True, "message": "已加入养马赛 #1083"}}
     client = _FakeClient(_horse_state(stamina=20, satiety=80, feed_today=0, match=_active_match()), [feed_ok, join_ok])
 
-    await _care_once(ctx, {"horse_feed_type": "fine"}, client)
+    await _care_once(ctx, {**_DIVINE_ON, "horse_feed_type": "fine"}, client)
 
     assert len(client.posts) == 2
     assert client.posts[0][1]["action"] == "feed" and client.posts[0][1]["feedType"] == "divine"
@@ -373,7 +376,7 @@ async def test_match_race_waits_when_divine_cannot_reach() -> None:
     ctx = _FakeCtx()
     client = _FakeClient(_horse_state(stamina=10, match=_active_match()), {"ok": True, "result": {"ok": True}})
 
-    await _care_once(ctx, {"horse_race_min_stamina": 70}, client)
+    await _care_once(ctx, {**_DIVINE_ON, "horse_race_min_stamina": 70}, client)
 
     assert client.posts == []
     assert any("等待体力恢复" in msg for _, msg in ctx.log.records)
@@ -386,7 +389,7 @@ async def test_match_race_no_join_when_divine_feed_fails() -> None:
     feed_fail = {"ok": False, "result": {"ok": False, "code": "exhausted", "message": "仙草额度已用完"}}
     client = _FakeClient(_horse_state(stamina=20, match=_active_match()), feed_fail)
 
-    await _care_once(ctx, {}, client)
+    await _care_once(ctx, dict(_DIVINE_ON), client)
 
     assert len(client.posts) == 1 and client.posts[0][1]["action"] == "feed"
     assert not any(body.get("action") == "join" for _, body in client.posts)
@@ -420,7 +423,7 @@ async def test_match_race_feeds_divine_then_joins_low_stamina() -> None:
     join_ok = {"ok": True, "result": {"ok": True, "message": "已加入养马赛 #1083"}}
     client = _FakeClient(_horse_state(stamina=11, satiety=80, feed_today=0, match=_active_match()), [feed_ok, join_ok])
 
-    await _care_once(ctx, {"horse_feed_type": "fine"}, client)
+    await _care_once(ctx, {**_DIVINE_ON, "horse_feed_type": "fine"}, client)
 
     assert len(client.posts) == 2
     assert client.posts[0][1]["action"] == "feed" and client.posts[0][1]["feedType"] == "divine"
@@ -443,7 +446,7 @@ async def test_match_race_feeds_divine_even_when_fine_on_cooldown() -> None:
     join_ok = {"ok": True, "result": {"ok": True, "message": "已加入养马赛 #1083"}}
     client = _FakeClient(_horse_state(stamina=20, satiety=80, feed_today=0, match=_active_match()), [feed_ok, join_ok])
 
-    await _care_once(ctx, {"horse_feed_type": "fine"}, client)
+    await _care_once(ctx, {**_DIVINE_ON, "horse_feed_type": "fine"}, client)
 
     assert client.posts[0][1]["feedType"] == "divine"
     assert client.posts[1][1]["action"] == "join"
@@ -456,7 +459,7 @@ async def test_match_race_skips_when_divine_blocked() -> None:
     ctx.kv.set("horse:divine_cooldown_until", _now_ms() + 600000)
     client = _FakeClient(_horse_state(stamina=12, match=_active_match()), {"ok": True, "result": {"ok": True}})
 
-    await _care_once(ctx, {}, client)
+    await _care_once(ctx, dict(_DIVINE_ON), client)
 
     assert client.posts == []
     assert any("仙草暂不可喂" in msg for _, msg in ctx.log.records)
@@ -478,7 +481,7 @@ async def test_match_race_divine_cooldown_response_stores_backoff() -> None:
     client = _FakeClient(_horse_state(stamina=12, feed_today=5, match=_active_match()), action)
     before = _now_ms()
 
-    await _care_once(ctx, {}, client)
+    await _care_once(ctx, dict(_DIVINE_ON), client)
 
     assert ctx.kv.get("horse:divine_cooldown_until") == pytest.approx(before + 1800000, abs=5000)
     assert ctx.notifications == []  # 冷却静默，不打扰
@@ -539,7 +542,7 @@ async def test_feed_in_cooldown_falls_back_to_divine() -> None:
     action = {"ok": True, "result": {"ok": True, "feedType": "divine", "feedLabel": "仙草", "amount": 1000}}
     client = _FakeClient(_horse_state(stamina=40, feed_today=1), action)
 
-    await _care_once(ctx, {}, client)
+    await _care_once(ctx, dict(_DIVINE_ON), client)
 
     assert len(client.posts) == 1 and client.posts[0][1]["feedType"] == "divine"
 
@@ -598,7 +601,7 @@ async def test_feeds_share_cooldown_but_divine_is_independent() -> None:
     action = {"ok": True, "result": {"ok": True, "feedType": "divine", "feedLabel": "仙草"}}
     client = _FakeClient(match_state, action)
 
-    await _care_once(ctx, {}, client)
+    await _care_once(ctx, dict(_DIVINE_ON), client)
 
     assert client.posts and client.posts[0][1]["feedType"] == "divine"  # 精草冷却不影响仙草
 
@@ -636,7 +639,7 @@ async def test_daily_feed_falls_back_to_divine_when_quota_used() -> None:
     action = {"ok": True, "result": {"ok": True, "feedType": "divine", "feedLabel": "仙草", "amount": 1000}}
     client = _FakeClient(_horse_state(stamina=40, feed_today=5), action)
 
-    await _care_once(ctx, {"horse_feed_type": "fine", "horse_feed_threshold": 70}, client)
+    await _care_once(ctx, {**_DIVINE_ON, "horse_feed_type": "fine", "horse_feed_threshold": 70}, client)
 
     assert client.posts and client.posts[0][1]["feedType"] == "divine"
 
@@ -650,6 +653,40 @@ async def test_daily_feed_skips_when_all_quota_used() -> None:
     await _care_once(ctx, {"horse_feed_type": "fine", "horse_feed_threshold": 70}, client)
 
     assert client.posts and client.posts[0][1]["action"] == "walk"
+
+
+@pytest.mark.asyncio
+async def test_divine_feed_disabled_by_default_skips_match_race() -> None:
+    # 默认关闭仙草：玩家赛体力不足时既不喂仙草也不报名，等体力自然恢复
+    ctx = _FakeCtx()
+    client = _FakeClient(_horse_state(stamina=20, match=_active_match()), {"ok": True, "result": {"ok": True}})
+
+    await _care_once(ctx, {"horse_feed_type": "fine"}, client)
+
+    assert client.posts == []
+
+
+@pytest.mark.asyncio
+async def test_divine_feed_disabled_skips_daily_feed_fallback() -> None:
+    # 默认关闭仙草：普通草额度用尽后不再退回仙草，体力不足直接跳过喂食
+    ctx = _FakeCtx()
+    client = _FakeClient(_horse_state(stamina=40, feed_today=5), {"ok": True, "result": {"ok": True}})
+
+    await _care_once(ctx, {"horse_feed_type": "fine", "horse_feed_threshold": 70}, client)
+
+    assert not any(body.get("feedType") == "divine" for _, body in client.posts)
+
+
+@pytest.mark.asyncio
+async def test_feed_type_divine_falls_back_to_fine_when_disabled() -> None:
+    # 配置草料选了仙草但开关关闭 → 回落精草，避免普通喂食分支被整体跳过
+    ctx = _FakeCtx()
+    action = {"ok": True, "result": {"ok": True, "feedType": "fine", "feedLabel": "精草", "amount": 300}}
+    client = _FakeClient(_horse_state(stamina=40, feed_today=1), action)
+
+    await _care_once(ctx, {"horse_feed_type": "divine", "horse_feed_threshold": 70}, client)
+
+    assert client.posts and client.posts[0][1]["feedType"] == "fine"
 
 
 def test_format_feed_table_uses_structured_fields_not_server_blob() -> None:

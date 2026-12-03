@@ -278,7 +278,12 @@ def _feed_cooldown_handle(ctx: object, r: dict, key: str, now_ms: int) -> None:
 
 def _configured_feed_type(cfg: dict) -> str:
     feed_type = str(cfg.get("horse_feed_type", "fine") or "fine")
-    return feed_type if feed_type in _FEED_LABELS else "fine"
+    if feed_type not in _FEED_LABELS:
+        return "fine"
+    # 仙草被禁用时即使配置成 divine 也回落到精草，否则普通喂食分支会被整体跳过
+    if feed_type == "divine" and not cfg.get("horse_allow_divine_feed", False):
+        return "fine"
+    return feed_type
 
 
 def _in_cooldown(ctx: object, key: str, now_ms: int) -> bool:
@@ -397,7 +402,11 @@ async def _care_once(ctx: object, cfg: dict, client: HdskyClient) -> None:
     # 补体力：玩家赛可加入但体力不足 → 喂一个仙草(+50)，喂成功后同轮立即参赛，
     # 不等下一轮轮询。一个仙草仍不达标就不浪费额度，等体力自然恢复；
     # 仙草额度/冷却不可用则本轮空手，不遛马耗体力。
+    # horse_allow_divine_feed=False（默认）时整段跳过：仙草 1000 银元换一次 100 银元
+    # 报名额、期望收益只有几十银元，纯亏，满级马更没必要为参赛烧仙草。
     if match_joinable and stamina < min_stamina:
+        if not cfg.get("horse_allow_divine_feed", False):
+            return
         divine_gain = _FEED_STAMINA["divine"]
         if stamina + divine_gain < min_stamina:
             ctx.log.debug(
@@ -440,7 +449,7 @@ async def _care_once(ctx: object, cfg: dict, client: HdskyClient) -> None:
                 ctx, cfg, client, feed_type, f"今日普通喂养 {feed_count}/{feed_max}，体力 {stamina}", stamina
             )
             return
-        if _divine_feed_ready(st, profile, now_ms, ctx):
+        if cfg.get("horse_allow_divine_feed", False) and _divine_feed_ready(st, profile, now_ms, ctx):
             await _do_feed(ctx, cfg, client, "divine", f"普通草料不可用，体力 {stamina} < {threshold}，喂仙草", stamina)
             return
         if (
