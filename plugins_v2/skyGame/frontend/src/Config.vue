@@ -27,6 +27,7 @@ const DEFAULTS = {
   auth_auto_renew: true,
   auth_check_interval: 1800,
   auth_notify: true,
+  hdsky_uid: '',
   // 养马
   horse_enabled: false,
   horse_poll_interval: 120,
@@ -237,6 +238,11 @@ async function renewNow() {
               使用平台 CookieCloud 同步 HDSky 门户 Cookie；未同步时平台会在通知中心提醒管理员。
             </span>
             <div class="grid">
+              <div class="fld">
+                <span class="lbl">HDSky UID</span>
+                <input v-model="cfg.hdsky_uid" class="inp" type="text" placeholder="你自己的数字 UID" />
+                <span class="help">自动登录门户时收验证码的账号 UID。必须填自己的；留空则跳过自动续期（不会套用任何默认 UID）</span>
+              </div>
               <div class="fld">
                 <span class="lbl">会话体检间隔(秒)</span>
                 <input v-model.number="cfg.auth_check_interval" class="inp" type="number" min="600" max="7200" step="300" />

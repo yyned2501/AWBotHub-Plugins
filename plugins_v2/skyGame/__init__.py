@@ -1,5 +1,5 @@
 # =============================================================================
-# AWBotHub 插件：天空游戏 (skyGame) v1.30.3
+# AWBotHub 插件：天空游戏 (skyGame) v1.30.4
 #
 # 天空系列游戏的统一入口：Vue 配置界面左侧按游戏分组，各游戏逻辑拆到
 # games/ 子模块，互不干扰。当前收录：
@@ -33,7 +33,7 @@ from .games import hdsky_auth, kv_facade
 __plugin__ = {
     "name": "天空游戏",
     "id": "skyGame",
-    "version": "1.30.3",
+    "version": "1.30.4",
     "author": "Yy",
     "description": "天空系列游戏统一入口：炸金花/养马/十点半自动参与、幸运轮盘免费抽奖、刮刮乐掉落兜底。",
     "icon": "https://raw.githubusercontent.com/yyned2501/AWBotHub-Plugins/main/icons/skyGame.svg",
@@ -100,10 +100,11 @@ __plugin__ = {
         },
         "hdsky_uid": {
             "type": "string",
-            "default": "105577",
+            "default": "",
             "label": "HDSky UID",
             "section": "Cookie 自动续期",
-            "help": "自动登录门户时收验证码的用户 ID（必须按字符串发送）",
+            "help": "你自己的 HDSky 数字 UID（收验证码的账号）。必须填自己的；留空则不自动登录门户，"
+            "不会使用任何默认/他人 UID",
             "order": 32,
         },
         "hdsky_cookie_file": {
@@ -694,6 +695,12 @@ __plugin__ = {
         },
     },
     "changelog": (
+        "v1.30.4 修复（重要）：\n"
+        "- hdsky_uid 默认值原为作者自己的 UID（105577），插件上架市场后，所有没填该字段的用户\n"
+        "  都会以作者身份请求门户验证码：门户日志显示「验证码已发送（用户 yyned2501）」，\n"
+        "  同时会把验证码站内信刷到作者账号；\n"
+        "- 默认值改为空，未配置时不再自动登录门户，直接报「未配置 HDSky UID」；\n"
+        "- 配置页「Cookie 自动续期」补 HDSky UID 输入框（原先该项无 UI，用户改不了）；\n"
         "v1.30.3 修复：\n"
         "- 补齐自定义 Vue 配置页的仙草开关控件（v1.30.2 只加了后端 schema，skyGame 的配置页是\n"
         "  frontend/src/Config.vue 硬编码渲染，不读 schema，所以面板上看不到该开关）；\n"

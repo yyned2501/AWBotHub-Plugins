@@ -25,7 +25,11 @@ import httpx
 
 from .hdsky import DEFAULT_BASE_URL, DEFAULT_COOKIE_FILE, make_client, read_portal_session, resolve_proxy
 
-DEFAULT_HDSKY_UID = "105577"
+# 不设默认值：门户登录用「UID + hdsky.me 站内信验证码」认身份，
+# 留空代表未配置，必须由使用者在插件配置里填自己的 UID。
+# 早期版本把作者自己的 UID 写成默认值，导致所有装插件的人都以作者身份请求验证码
+# （门户日志显示「验证码已发送（用户 yyned2501）」），已改为空。
+DEFAULT_HDSKY_UID = ""
 DEFAULT_CHECK_INTERVAL = 1800
 
 # hdsky.me PT 站（NexusPHP），收件箱 messages.php
@@ -178,13 +182,15 @@ class CookieRenewer:
 
     async def _login_portal(self, base: str, proxy: str = "") -> None:
         """PT 站验证码自动登录门户，新会话写入本地 cookie 文件供客户端兜底读取。"""
+        uid = str(self._ctx.config.get("hdsky_uid", "") or DEFAULT_HDSKY_UID).strip()
+        if not uid:
+            raise RenewError("未配置 HDSky UID：请在插件配置「Cookie 自动续期」里填写自己的 UID，留空不会自动登录")
         cookies = getattr(self._ctx, "cookies", None)
         if cookies is None or not getattr(cookies, "available", False):
             raise RenewError("平台 Cookie 同步不可用，请在系统设置中配置 CookieCloud")
         pt_cookie = str(await cookies.header(PT_SITE_DOMAIN, path="/") or "")
         if not pt_cookie:
             raise RenewError(f"平台未同步 {PT_SITE_DOMAIN} 的 PT 站 Cookie，无法自动登录门户")
-        uid = str(self._ctx.config.get("hdsky_uid", "") or DEFAULT_HDSKY_UID).strip()
         cookie_file = str(self._ctx.config.get("hdsky_cookie_file", "") or DEFAULT_COOKIE_FILE)
 
         pt_headers = {"Cookie": pt_cookie, "User-Agent": _BROWSER_UA, "Referer": f"{PT_BASE}/messages.php"}

@@ -149,7 +149,7 @@ async def test_renew_debounce_skips_second_attempt(monkeypatch: pytest.MonkeyPat
 
 
 async def test_renew_without_platform_cookies_returns_false() -> None:
-    ctx = FakeCtx()
+    ctx = FakeCtx({"hdsky_uid": "105577"})
     renewer = CookieRenewer(ctx)
     assert await renewer.renew() is False
     assert any("平台 Cookie 同步不可用" in msg for _, msg in ctx.log.records)
@@ -206,7 +206,7 @@ async def test_renew_falls_back_to_portal_login(monkeypatch: pytest.MonkeyPatch)
 
 async def test_login_portal_without_pt_cookie_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     """门户会话拿不到、PT 站 Cookie 也没同步 → 明确报缺 hdsky.me Cookie。"""
-    ctx = FakeCtx()
+    ctx = FakeCtx({"hdsky_uid": "105577"})
     ctx.cookies = FakeCookies({})
     renewer = CookieRenewer(ctx)
 
@@ -216,7 +216,7 @@ async def test_login_portal_without_pt_cookie_raises(monkeypatch: pytest.MonkeyP
 
 async def test_login_portal_uses_resolved_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
     """出站代理要真的传到门户与 PT 站两个客户端（家宽直连被站方拒连时的唯一出路）。"""
-    ctx = FakeCtx({"hdsky_proxy": "http://192.168.31.10:7890"})
+    ctx = FakeCtx({"hdsky_proxy": "http://192.168.31.10:7890", "hdsky_uid": "105577"})
     ctx.cookies = FakeCookies({"hdsky.me": "c_secure_uid=aaa"})  # 无门户会话 → 直接进验证码登录
     renewer = CookieRenewer(ctx)
     built: list[str] = []
@@ -282,6 +282,26 @@ async def test_login_portal_writes_renewed_cookie(tmp_path: Any, monkeypatch: py
     assert posts[0][1] == {"hdskyUid": "105577"}  # UID 必须按字符串发送
     assert posts[1][1] == {"hdskyUid": "105577", "code": "830964"}
     assert any("续期成功" in msg for msg, _ in ctx.notified)
+
+
+async def test_login_portal_requires_explicit_uid(tmp_path: Any) -> None:
+    """未配置 hdsky_uid 必须拒绝自动登录：插件上架市场后不能用作者/任何默认 UID。"""
+    ctx = FakeCtx({"auth_notify": True, "hdsky_cookie_file": str(tmp_path / "c.txt")})
+    ctx.cookies = FakeCookies({"hdsky.me": "c_secure_uid=aaa"})
+    renewer = CookieRenewer(ctx)
+
+    with pytest.raises(RenewError, match="未配置 HDSky UID"):
+        await renewer._login_portal("https://hdsky.supertimi.de:8443")
+
+
+async def test_login_portal_rejects_blank_uid(tmp_path: Any) -> None:
+    """显式填空字符串等同于未配置，不能退回任何默认值。"""
+    ctx = FakeCtx({"auth_notify": True, "hdsky_cookie_file": str(tmp_path / "c.txt"), "hdsky_uid": "  "})
+    ctx.cookies = FakeCookies({"hdsky.me": "c_secure_uid=aaa"})
+    renewer = CookieRenewer(ctx)
+
+    with pytest.raises(RenewError, match="未配置 HDSky UID"):
+        await renewer._login_portal("https://hdsky.supertimi.de:8443")
 
 
 # ── 门户网关瞬时故障重试（_portal_post）────────────────────────
