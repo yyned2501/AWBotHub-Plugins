@@ -1007,11 +1007,14 @@ async def test_dealer_player_observation_clears_empty_count_on_settlement(
 
 
 @pytest.mark.asyncio
-async def test_auto_dealer_pauses_when_empty_round_retry_limit_reached() -> None:
+@pytest.mark.parametrize("unlimited", [None, False])
+async def test_auto_dealer_pauses_when_empty_round_retry_limit_reached(unlimited: bool | None) -> None:
     ctx = _FakeCtx()
     ctx.kv.set("tenhalf:idle_since", str(time.time() - 60))
     ctx.kv.set("tenhalf:dealer_empty", json.dumps({"count": 2}))
     cfg = {"tenhalf_enabled": True, "tenhalf_auto_dealer_enabled": True, "tenhalf_auto_dealer_max_retries": 2}
+    if unlimited is not None:
+        cfg["tenhalf_auto_dealer_unlimited"] = unlimited
     client = _FakeClient(_game(active=False), _OK)
 
     await _once(ctx, cfg, client)
@@ -1019,6 +1022,31 @@ async def test_auto_dealer_pauses_when_empty_round_retry_limit_reached() -> None
 
     assert client.posts == []
     assert sum("连续空桌 2 次已达上限" in msg for _, msg in ctx.log.records) == 1
+
+
+@pytest.mark.asyncio
+async def test_unlimited_auto_dealer_reopens_at_cap_and_keeps_counting() -> None:
+    ctx = _FakeCtx()
+    ctx.kv.set("tenhalf:idle_since", str(time.time() - 60))
+    ctx.kv.set("tenhalf:dealer_empty", json.dumps({"count": 2}))
+    cfg = {
+        "tenhalf_enabled": True,
+        "tenhalf_auto_dealer_enabled": True,
+        "tenhalf_auto_dealer_max_retries": 2,
+        "tenhalf_auto_dealer_unlimited": True,
+    }
+    client = _FakeClient(_game(active=False, round_id=777), {"ok": True, "roundId": 778})
+
+    await _once(ctx, cfg, client)
+
+    assert len(client.posts) == 1
+    assert ctx.kv.get("tenhalf:dealer_round") == "778"
+    assert json.loads(str(ctx.kv.get("tenhalf:dealer_empty"))) == {"count": 2}
+
+    await _once(ctx, cfg, _FakeClient(_game(active=False, round_id=778), _OK))
+
+    assert json.loads(str(ctx.kv.get("tenhalf:dealer_empty"))) == {"count": 3}
+    assert not any("已达上限" in msg for _, msg in ctx.log.records)
 
 
 @pytest.mark.asyncio

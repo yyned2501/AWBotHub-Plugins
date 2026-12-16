@@ -1,5 +1,5 @@
 # =============================================================================
-# AWBotHub 插件：天空游戏 (skyGame) v1.31.0
+# AWBotHub 插件：天空游戏 (skyGame) v1.31.1
 #
 # 天空系列游戏的统一入口：Vue 配置界面左侧按游戏分组，各游戏逻辑拆到
 # games/ 子模块，互不干扰。当前收录：
@@ -33,7 +33,7 @@ from .games import hdsky_auth, kv_facade
 __plugin__ = {
     "name": "天空游戏",
     "id": "skyGame",
-    "version": "1.31.0",
+    "version": "1.31.1",
     "author": "Yy",
     "description": "天空系列游戏统一入口：炸金花/养马/十点半自动参与、幸运轮盘免费抽奖、刮刮乐掉落兜底。",
     "icon": "https://raw.githubusercontent.com/yyned2501/AWBotHub-Plugins/main/icons/skyGame.svg",
@@ -557,6 +557,14 @@ __plugin__ = {
             "help": "开庄后无人报名、牌桌被门户自动结束时，若掉落配额未满则再次开庄，最多连续 N 次；"
             "0 表示空桌后不再自动开庄。只要有一局有玩家参与，计数即清零。",
         },
+        "tenhalf_auto_dealer_unlimited": {
+            "type": "boolean",
+            "default": False,
+            "label": "不受重试次数限制（测试用）",
+            "section": "十点半",
+            "order": 48.8,
+            "help": "开启后忽略「空桌最大重试次数」，空桌自动结束后持续重新开庄；仅用于测试，正式使用请关闭。",
+        },
         # ── AI 评价（v1.23.16：十点半旧 tenhalf_ai_comment 迁移至此）──
         "ai_review_enabled": {
             "type": "boolean",
@@ -736,6 +744,7 @@ __plugin__ = {
         },
     },
     "changelog": (
+        "v1.31.1 十点半新增测试用「不受重试次数限制」开关，默认关闭；开启后仅跳过空桌重试次数上限。\n"
         "v1.31.0 十点半新增「无人开局时自动开庄」，默认关闭：\n"
         "- 空闲达设置秒数且掉落未满时开庄；庄家位用全局庄家画像代理对手，平局算庄家赢，五小赢 ×5；\n"
         "- 空桌自动结束后按空闲等待秒数重开，受掉落配额及可配置的连续空桌上限限制（默认 3，0 禁止空桌后重开）；\n"
