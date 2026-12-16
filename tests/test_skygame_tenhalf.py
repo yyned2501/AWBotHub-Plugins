@@ -1267,6 +1267,29 @@ async def test_dealer_draw_only_uses_portal_actions(
     assert ctx.notifications == []
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("actions", [["hit", "stand", "status"], ["status"]])
+async def test_busted_dealer_stands_only_when_available(actions: list[str]) -> None:
+    ctx = _FakeCtx()
+    state = _game(phase="dealer_draw", dealer={"isSelf": True}, actions=actions, round_id=77654)
+    game = state["game"]
+    assert isinstance(game, dict)
+    game["self"] = {"total": "13", "status": "爆牌", "cards": ["A♦", "K♥", "Q♦", "4♠", "7♥"]}
+    client = _FakeClient(state, _OK)
+
+    await _once(ctx, {}, client)
+    await _once(ctx, {}, client)
+
+    success_log = ("INFO", "十点半 #77654 庄家爆牌（点数 13），已停牌")
+    if "stand" in actions:
+        assert [(path, body["action"]) for path, body in client.posts] == [("/api/portal/tenhalf/action", "stand")]
+        assert ctx.log.records.count(success_log) == 1
+        assert any("已爆牌，按门户要求停牌进入玩家阶段" in msg for _, msg in ctx.log.records)
+    else:
+        assert client.posts == []
+        assert success_log not in ctx.log.records
+
+
 def _draw_state(total: float, actions: list[str] | None = None) -> dict[str, object]:
     return _game(
         phase="player_draw",
@@ -1588,6 +1611,22 @@ async def test_dealer_settlement_uses_dealer_delta_without_self_profile(last_rid
     dealers = json.loads(str(ctx.kv.get("tenhalf:dealers") or "{}"))
     assert sum(entry["rounds"] for entry in dealers.values()) == int(from_history)
     assert len(ai.calls) == 1 and "玩家" in ai.calls[0][0] and "停牌" in ai.calls[0][0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", ["庄家赢 +99", None])
+async def test_dealer_settlement_log_uses_self_text(text: str | None) -> None:
+    ctx = _FakeCtx()
+    ctx.kv.set("tenhalf:dealer_round", "777")
+    last = _last_result()
+    settlement = last["settlement"]
+    assert isinstance(settlement, dict)
+    settlement["dealerDelta"] = 99
+    settlement["self"] = {"role": "dealer", "delta": 99, "text": text} if text is not None else None
+
+    await _once(ctx, {}, _FakeClient(_game(active=False, last_result=last), _OK))
+
+    assert ("INFO", f"十点半 #777 结算 +99 银元（{text or ''}）") in ctx.log.records
 
 
 @pytest.mark.asyncio

@@ -1053,7 +1053,9 @@ async def _settle_round(ctx: object, cfg: dict, rid: object, settlement: object)
             if settlement is not None:
                 ctx.log.warning("十点半 #%s 庄家结算缺少有效的 dealerDelta，不入账", rid)
             return
-        opponent, result_text = "玩家", ""
+        opponent = "玩家"
+        me = settlement.get("self") if isinstance(settlement, dict) else None
+        result_text = str(me.get("text") or "") if isinstance(me, dict) else ""
     else:
         settlement = settlement if isinstance(settlement, dict) else {}
         _record_dealer(ctx, settlement, cards=dealer_cards, dealer_key=observed_key or "")
@@ -1302,24 +1304,25 @@ async def _submit_action(
     ev_hit: float | None = None,
     ev_stand: float | None = None,
     ev_fold: float | None = None,
-) -> None:
-    """提交要牌/停牌/认输。同局同点数同动作去重；过程不推送，只记日志与本局决策轨迹。"""
+) -> bool:
+    """提交要牌/停牌/认输；仅本次请求成功返回 True，同动作去重且只记日志与轨迹。"""
     rid = game.get("roundId")
     sig = f"{rid}:{action}:{total:g}"
     if ctx.kv.get(_LAST_ACTION_KEY, "") == sig:
         ctx.log.debug("十点半决策未变化（%s），不重复提交", sig)
-        return
+        return False
     r = await client.post(_ACTION_PATH, {"action": action, "requestKey": request_key()})
     ok, msg = _portal_action_result(r)
     if not ok:
         ctx.log.warning("十点半 %s 失败 #%s: %s", action, rid, msg)
-        return
+        return False
     ctx.kv.set(_LAST_ACTION_KEY, sig)
     label = _ACTION_LABELS.get(action, action)
     ctx.log.info("十点半 #%s %s（点数 %g，%s）", rid, label, total, reason)
     self_info = game.get("self")
     cards = self_info.get("cards") if isinstance(self_info, dict) else None
     _record_decision(ctx, rid, total, cards, action, ev_hit, ev_stand, ev_fold)
+    return True
 
 
 async def _draw_as_dealer(
@@ -1344,6 +1347,10 @@ async def _draw_as_dealer(
         ctx.log.debug("十点半 #%s 读不到我方庄家点数，跳过本轮", rid)
         return
     if total > _TARGET:
+        if "stand" in actions and await _submit_action(
+            ctx, client, game, "stand", "已爆牌，按门户要求停牌进入玩家阶段", total
+        ):
+            ctx.log.info("十点半 #%s 庄家爆牌（点数 %g），已停牌", rid, total)
         return
     raw_cards = self_info.get("cards")
     cards = len(raw_cards) if isinstance(raw_cards, list) else max(0, _int_or(dealer.get("cardCount")) or 0)

@@ -98,20 +98,27 @@
 | 用途 | 方法与路径 | 请求体 | 证据 |
 | --- | --- | --- | --- |
 | 轮询牌局状态 | `GET /api/portal/tenhalf` | 无 | 2026-08-17 实测（tower cookie） |
-| 开庄创建牌桌 | `POST /api/portal/tenhalf/start` | `{requestKey, amount}`（amount=单人下注上限 100–10000） | 前端源码，POST 待验证；开庄需备本局上限 10 倍本金，报名面板同步 TG 官群 |
-| 牌局动作 | `POST /api/portal/tenhalf/action` | `{requestKey, action, amount?}`；`action` ∈ `join`（下注报名，需 amount ∈ [limits.minAmount, game.amount]）/`hit`（要牌）/`stand`（停牌）/`fold`（认输） | 前端源码，POST 待验证；`status` 也出现在 actions 中但前端过滤不展示 |
+| 开庄创建牌桌 | `POST /api/portal/tenhalf/start` | `{requestKey, amount}`（amount=单人下注上限 100–10000） | 2026-12-16 实测开庄金额 100；开庄需备本局上限 10 倍本金，报名面板同步 TG 官群 |
+| 牌局动作 | `POST /api/portal/tenhalf/action` | `{requestKey, action, amount?}`；`action` ∈ `join`（下注报名，需 amount ∈ [limits.minAmount, game.amount]）/`hit`（要牌）/`stand`（停牌）/`fold`（认输） | 2026-12-16 实测庄家 `hit`、`stand`；`status` 出现在 `actions` 中，但前端过滤不展示，本局未提交 |
 
-**v1.31.0 自动开庄（默认关闭）**：使用 `POST /api/portal/tenhalf/start`，按门户前端源码契约发送 `{requestKey, amount}`。**待实测**；实测后回填成功/失败回包与新局号字段。
+**自动开庄与完整庄家局（默认关闭；2026-12-16，#77652 实测）**：
 
-空桌自动结束的回包形态待实测（是否有 `settlement`、`results[]` 是否为空）。
+- **创建与发布**：`POST /start` 成功返回顶层 `ok: true`，`result.roundId` 为新局号，`result.message` 提示「开局已受理，TG 面板确认后开放报名」。同回包 `game` 的 `roundId` 一致，`active=true`、`canStart=false`、`phase="signup"`、`amount=100`、`deadlineAtMs=0`；`gameCreation.paused=false`、`gameCreation.canCreate=true`；`dealer.dealer=true`、`dealer.isSelf=true`、`betAmount=0`、`cardCount=0`、`total="0"`、`status="可继续要牌"`。`publicationStatus` 最初为 `pending`，下一次轮询已自动变为 `sent`，本局无需人工确认。
+- **庄家抓牌**：`phase="dealer_draw"` 时 `actions=["hit","stand","status"]`。实测向 `/action` 提交 `hit`、`stand` 均只带 `action` 和 `requestKey`，都返回顶层 `ok: true`。`hit` 的 `result.message` 为「当前点数：9 点。」，仍在 `dealer_draw`；`stand` 的文案为「请自行记住点数，已进入玩家抓牌阶段。」，同回包 `game.phase` 已变为 `player_draw`。
+- **结算与回查**：`active=false` 的快照中，`lastResult` 包含 `roundId`、`amount`、`dealer`、`dealerSource`、`settledAtMs` 和 `settlement`；`history[]` 保留同一条结算。`settlement` 含 `dealerDisplayName`、`dealerSource`、`dealerHandLabel`、`dealerDelta`、`rakeTotal`、`self{role,delta,text}`、`results[]{displayName,source,handLabel,resultText,delta}`。本局庄家 `dealerSource="web"`、`dealerHandLabel="9 点"`、`dealerDelta=99`、`rakeTotal=2`，`self={"role":"dealer","delta":99,"text":"庄家赢 +99"}`，`results` 含 3 名玩家。庄家按 `dealerDelta` 入账，日志文案取 `self.text`。
+- **开庄冷却**：`game.startLimit` 含 `canStart`、`cooldownSeconds`（180）、`nextStartAtMs`、`retryAfterSeconds`、`statusCode`、`message`。进行中为 `statusCode=409`（「当前已有一局十点半正在进行。」）；结束后若仍在冷却，为 `statusCode=429`（「十点半每个账户每 3 分钟最多开一局，请 N 秒后重试。」）。这些是状态快照里的业务码，两种情况下 `game.canStart` 都是 `false`，现有开庄门控已经覆盖。
+
+**庄家爆牌需显式停牌（#77654 实测）**：要牌回包提示「当前点数：N 点，已爆牌；请停牌进入玩家阶段。」门户仍允许 `stand`；不提交则停留在 `dealer_draw`，实测约 40 秒后才由 `deadlineAtMs` 推进到 `player_draw`。
+
+**空桌自动结束仍待实测**：本局有 3 名玩家，无法确认无人报名结束时是否返回 `settlement`、`results[]` 是否为空。
 
 **v1.31.2** 新增默认关闭的测试开关 `tenhalf_auto_dealer_ignore_quota`；开启后仅跳过自动开庄的掉落配额拦截，玩家位报名仍受配额限制（本开关未改变掉落守卫语义）。v1.31.1 的「不受重试次数限制」开关为误读需求，已撤回。
 
 **GET 实测字段（active=false 无进行中牌局）**：`game.active/canStart`、`game.gameCreation{paused,canCreate,message,updatedAtMs,updatedBy}`（全局开局开关）、`game.limits{minAmount:100,maxAmount:10000,maxPlayers:10}`、`game.lastResult` 与 `game.history[]`（roundId/amount/dealer/dealerSource/settledAtMs/settlement{dealerDisplayName,dealerSource,dealerHandLabel,dealerDelta,rakeTotal,self,results[]{displayName,source,handLabel,resultText,delta}}）。
 
-**active=true 时字段（前端渲染源码，待实测验证）**：`roundId/phase`（`signup` 报名中 → `dealer_draw` 庄家抓牌 → `player_draw` 玩家抓牌 → `settled` 已结算）、`amount`（单人下注上限）、`deadlineAtMs`（阶段倒计时）、`dealer`、`players[]`（`isSelf/folded/bust/dealer/ai/source/displayName/status/cardCount/betAmount`，source 含 app/web/telegram/ai）、`actions[]`、`self{cards[],total,status}`。
+**active=true 时字段（庄家局实测及前端源码）**：`roundId/phase`（实测 `signup` 报名中 → `dealer_draw` 庄家抓牌 → `player_draw` 玩家抓牌；结束后观察到 `active=false`，前端也识别 `settled`）、`amount`（单人下注上限）、`deadlineAtMs`（阶段倒计时）、`dealer`、`players[]`（`isSelf/folded/bust/dealer/ai/source/displayName/status/cardCount/betAmount`，前端识别 app/web/telegram/ai）、`actions[]`、`self{cards[],total,status}`。
 
-**规则推断（结算文案反推，部分已实测）**：目标 10.5 点，超过即爆牌（玩家爆牌输掉下注、庄家爆牌玩家赢）；玩家点数大于庄家则赢，**平局算玩家输**；赢面有 1% 抽水（下注 100 赢 +99，`rakeTotal` 与庄家 delta 对应）；半点存在（实测点数 0.5/9.5 递增，J/Q/K 计 0.5 的经典十点半规则基本坐实）；有 AI 玩家参与（`player.ai`/source=ai）；**庄家爆牌局的 `dealerHandLabel` 不含「爆」字、直接显示超点点数（如「11点」，2026-08-17 实测）**，爆牌只能按点数 > 10.5 判定。**倍数机制（2026-08-18 实测发现）**：结算 `resultText` 带 ×N 倍数（如「下注 100 ×5」），「玩家/庄家 5 小」（5 张不爆）×5 坐实（如 #1931 +495/#1924 -500）；玩家爆牌局也出现过 ×2/×5（#1930/#1892/#1898），推测倍数由手牌张数成就驱动且全桌适用（具体规则待更多样本确认）；倍数放大爆牌代价，是 v1.20.0 爆牌红线 6.5 的依据。**`lastResult` 只在 settled 阶段窗口内可见、翻篇即丢（2026-08-18 实测）**：快速局停牌后 5 秒内就开下一局报名，settled 窗口可能短于轮询间隔，错过就永久错过——结算入账不能只信 `lastResult`，v1.19.1 起报名记局号、翻篇后从 `history[]`（带完整 settlement）补扫，history 也没有时降级推送兜底。
+**规则推断（结算文案反推，部分已实测）**：目标 10.5 点，超过即爆牌（玩家爆牌输掉下注、庄家爆牌玩家赢）；玩家点数大于庄家则赢，**平局算玩家输**；赢面有 1% 抽水（下注 100 赢 +99，`rakeTotal` 与庄家 delta 对应）；半点存在（实测点数 0.5/9.5 递增，J/Q/K 计 0.5 的经典十点半规则基本坐实）；有 AI 玩家参与（`player.ai`/source=ai）；**庄家爆牌局的 `dealerHandLabel` 不含「爆」字、直接显示超点点数（如「11点」，2026-08-17 实测）**，爆牌只能按点数 > 10.5 判定。**倍数机制（2026-08-18 实测发现）**：结算 `resultText` 带 ×N 倍数（如「下注 100 ×5」），「玩家/庄家 5 小」（5 张不爆）×5 坐实（如 #1931 +495/#1924 -500）；玩家爆牌局也出现过 ×2/×5（#1930/#1892/#1898），推测倍数由手牌张数成就驱动且全桌适用（具体规则待更多样本确认）；倍数放大爆牌代价，是 v1.20.0 爆牌红线 6.5 的依据。**`lastResult` 是近期结算快照，不是历史账本**：本次开庄实测在 `active=false` 时仍可见；2026-08-18 实测快速局可能在停牌后 5 秒内开下一局，轮询可能错过上一局的 `lastResult`。v1.19.1 起按已记录的局号从 `history[]` 补扫完整 `settlement`。
 
 ### 幸运轮盘（lucky，2026-08-17 调研发现，顺带记录）
 
