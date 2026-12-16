@@ -260,7 +260,7 @@ const DEFAULTS = {
   tenhalf_auto_dealer_amount: 100,
   tenhalf_auto_dealer_idle: 30,
   tenhalf_auto_dealer_max_retries: 3,
-  tenhalf_auto_dealer_unlimited: false,
+  tenhalf_auto_dealer_ignore_quota: false,
   // AI 评价（通用模块）
   ai_review_enabled: true,
   ai_review_games: ['tenhalf'],
@@ -1229,17 +1229,17 @@ return (_ctx, _cache) => {
                           ]),
                           _createElementVNode("label", _hoisted_105, [
                             _withDirectives(_createElementVNode("input", {
-                              "onUpdate:modelValue": _cache[52] || (_cache[52] = $event => ((cfg.tenhalf_auto_dealer_unlimited) = $event)),
+                              "onUpdate:modelValue": _cache[52] || (_cache[52] = $event => ((cfg.tenhalf_auto_dealer_ignore_quota) = $event)),
                               type: "checkbox"
                             }, null, 512), [
-                              [_vModelCheckbox, cfg.tenhalf_auto_dealer_unlimited]
+                              [_vModelCheckbox, cfg.tenhalf_auto_dealer_ignore_quota]
                             ]),
-                            _cache[178] || (_cache[178] = _createElementVNode("span", null, "不受重试次数限制（测试用）", -1))
+                            _cache[178] || (_cache[178] = _createElementVNode("span", null, "忽略掉落配额（测试用）", -1))
                           ]),
                           _cache[181] || (_cache[181] = _createElementVNode("span", {
                             class: "help",
                             style: {"margin-top":"-4px"}
-                          }, "开启后忽略「空桌最大重试次数」，空桌自动结束后持续重新开庄；仅用于测试，正式使用请关闭。", -1))
+                          }, "开启后自动开庄不再检查掉落配额是否已满；仅用于测试，正式使用请关闭。玩家位报名仍受配额限制。", -1))
                         ]),
                         _createElementVNode("section", _hoisted_106, [
                           _cache[184] || (_cache[184] = _createElementVNode("div", { class: "card-h" }, "庄家画像", -1)),
@@ -1560,6 +1560,6 @@ return (_ctx, _cache) => {
 }
 
 };
-const Config = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-bcf04691"]]);
+const Config = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-46bfe3ea"]]);
 
 export { Config as default };

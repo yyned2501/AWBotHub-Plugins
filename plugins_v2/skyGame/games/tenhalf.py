@@ -1233,7 +1233,7 @@ async def _maybe_start_dealer(ctx: object, cfg: dict, client: HdskyClient, game:
         return
     if not cfg.get("tenhalf_enabled") or not cfg.get("tenhalf_auto_dealer_enabled"):
         return
-    if game.get("canStart") is not True or quota_full:
+    if game.get("canStart") is not True or (quota_full and cfg.get("tenhalf_auto_dealer_ignore_quota") is not True):
         return
     creation = game.get("gameCreation")
     if not isinstance(creation, dict):
@@ -1244,15 +1244,14 @@ async def _maybe_start_dealer(ctx: object, cfg: dict, client: HdskyClient, game:
         return
     idle_cfg = _int_or(cfg.get("tenhalf_auto_dealer_idle") or 30)
     idle = max(10, min(idle_cfg if idle_cfg is not None else 30, 300))
-    if cfg.get("tenhalf_auto_dealer_unlimited") is not True:
-        count = _dealer_empty_count(ctx)
-        retry_cfg = _int_or(cfg.get("tenhalf_auto_dealer_max_retries"))
-        retry_limit = max(0, min(retry_cfg if retry_cfg is not None else 3, 20))
-        if count > 0 and count >= retry_limit:
-            if ctx.kv.get(_DEALER_EMPTY_LIMIT_LOG_KEY) != str(idle_since):
-                ctx.kv.set(_DEALER_EMPTY_LIMIT_LOG_KEY, str(idle_since))
-                ctx.log.info("十点半连续空桌 %d 次已达上限，暂停自动开庄", count)
-            return
+    count = _dealer_empty_count(ctx)
+    retry_cfg = _int_or(cfg.get("tenhalf_auto_dealer_max_retries"))
+    retry_limit = max(0, min(retry_cfg if retry_cfg is not None else 3, 20))
+    if count > 0 and count >= retry_limit:
+        if ctx.kv.get(_DEALER_EMPTY_LIMIT_LOG_KEY) != str(idle_since):
+            ctx.kv.set(_DEALER_EMPTY_LIMIT_LOG_KEY, str(idle_since))
+            ctx.log.info("十点半连续空桌 %d 次已达上限，暂停自动开庄", count)
+        return
     failed_at = _finite_float(_load_json(ctx.kv, _DEALER_START_FAIL_KEY).get("at"))
     if now - idle_since < idle or (failed_at is not None and 0 <= now - failed_at < _DEALER_START_BACKOFF):
         return

@@ -1007,14 +1007,11 @@ async def test_dealer_player_observation_clears_empty_count_on_settlement(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("unlimited", [None, False])
-async def test_auto_dealer_pauses_when_empty_round_retry_limit_reached(unlimited: bool | None) -> None:
+async def test_auto_dealer_pauses_when_empty_round_retry_limit_reached() -> None:
     ctx = _FakeCtx()
     ctx.kv.set("tenhalf:idle_since", str(time.time() - 60))
     ctx.kv.set("tenhalf:dealer_empty", json.dumps({"count": 2}))
     cfg = {"tenhalf_enabled": True, "tenhalf_auto_dealer_enabled": True, "tenhalf_auto_dealer_max_retries": 2}
-    if unlimited is not None:
-        cfg["tenhalf_auto_dealer_unlimited"] = unlimited
     client = _FakeClient(_game(active=False), _OK)
 
     await _once(ctx, cfg, client)
@@ -1022,31 +1019,6 @@ async def test_auto_dealer_pauses_when_empty_round_retry_limit_reached(unlimited
 
     assert client.posts == []
     assert sum("连续空桌 2 次已达上限" in msg for _, msg in ctx.log.records) == 1
-
-
-@pytest.mark.asyncio
-async def test_unlimited_auto_dealer_reopens_at_cap_and_keeps_counting() -> None:
-    ctx = _FakeCtx()
-    ctx.kv.set("tenhalf:idle_since", str(time.time() - 60))
-    ctx.kv.set("tenhalf:dealer_empty", json.dumps({"count": 2}))
-    cfg = {
-        "tenhalf_enabled": True,
-        "tenhalf_auto_dealer_enabled": True,
-        "tenhalf_auto_dealer_max_retries": 2,
-        "tenhalf_auto_dealer_unlimited": True,
-    }
-    client = _FakeClient(_game(active=False, round_id=777), {"ok": True, "roundId": 778})
-
-    await _once(ctx, cfg, client)
-
-    assert len(client.posts) == 1
-    assert ctx.kv.get("tenhalf:dealer_round") == "778"
-    assert json.loads(str(ctx.kv.get("tenhalf:dealer_empty"))) == {"count": 2}
-
-    await _once(ctx, cfg, _FakeClient(_game(active=False, round_id=778), _OK))
-
-    assert json.loads(str(ctx.kv.get("tenhalf:dealer_empty"))) == {"count": 3}
-    assert not any("已达上限" in msg for _, msg in ctx.log.records)
 
 
 @pytest.mark.asyncio
@@ -1102,6 +1074,46 @@ async def test_auto_dealer_respects_gates(gate: str) -> None:
     assert client.posts == []
     if gate == "active":
         assert ctx.kv.get("tenhalf:idle_since") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ignore_quota", "can_start", "expected_paths"),
+    [
+        (True, True, ["/api/portal/tenhalf/start"]),
+        (None, True, []),
+        (False, True, []),
+        (True, False, []),
+    ],
+)
+async def test_auto_dealer_quota_bypass_requires_can_start(
+    monkeypatch: pytest.MonkeyPatch, ignore_quota: bool | None, can_start: bool, expected_paths: list[str]
+) -> None:
+    monkeypatch.setattr(tenhalf.drop_guard, "paused", lambda _ctx: True)
+    ctx = _FakeCtx()
+    ctx.kv.set("tenhalf:idle_since", time.time() - 60)
+    cfg = {"tenhalf_enabled": True, "tenhalf_auto_dealer_enabled": True}
+    if ignore_quota is not None:
+        cfg["tenhalf_auto_dealer_ignore_quota"] = ignore_quota
+    state = _game(active=False)
+    state["game"]["canStart"] = can_start
+    state["game"]["gameCreation"] = {"paused": False, "canCreate": True}
+    client = _FakeClient(state, _OK)
+
+    await _once(ctx, cfg, client)
+
+    assert [path for path, _body in client.posts] == expected_paths
+
+
+@pytest.mark.asyncio
+async def test_auto_dealer_quota_bypass_does_not_allow_player_signup(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(tenhalf.drop_guard, "paused", lambda _ctx: True)
+    cfg = {"tenhalf_enabled": True, "tenhalf_auto_dealer_enabled": True, "tenhalf_auto_dealer_ignore_quota": True}
+    client = _FakeClient(_game(phase="signup", actions=["join"], dealer={"displayName": "甲"}), _OK)
+
+    await _once(_FakeCtx(), cfg, client)
+
+    assert client.posts == []
 
 
 @pytest.mark.asyncio

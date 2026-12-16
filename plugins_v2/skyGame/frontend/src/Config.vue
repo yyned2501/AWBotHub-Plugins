@@ -86,7 +86,7 @@ const DEFAULTS = {
   tenhalf_auto_dealer_amount: 100,
   tenhalf_auto_dealer_idle: 30,
   tenhalf_auto_dealer_max_retries: 3,
-  tenhalf_auto_dealer_unlimited: false,
+  tenhalf_auto_dealer_ignore_quota: false,
   // AI 评价（通用模块）
   ai_review_enabled: true,
   ai_review_games: ['tenhalf'],
@@ -607,10 +607,10 @@ async function renewNow() {
               </label>
             </div>
             <label class="row switch">
-              <input v-model="cfg.tenhalf_auto_dealer_unlimited" type="checkbox" />
-              <span>不受重试次数限制（测试用）</span>
+              <input v-model="cfg.tenhalf_auto_dealer_ignore_quota" type="checkbox" />
+              <span>忽略掉落配额（测试用）</span>
             </label>
-            <span class="help" style="margin-top:-4px">开启后忽略「空桌最大重试次数」，空桌自动结束后持续重新开庄；仅用于测试，正式使用请关闭。</span>
+            <span class="help" style="margin-top:-4px">开启后自动开庄不再检查掉落配额是否已满；仅用于测试，正式使用请关闭。玩家位报名仍受配额限制。</span>
           </section>
 
           <section class="card">

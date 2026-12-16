@@ -105,7 +105,7 @@
 
 空桌自动结束的回包形态待实测（是否有 `settlement`、`results[]` 是否为空）。
 
-**v1.31.1** 新增默认关闭的测试开关 `tenhalf_auto_dealer_unlimited`；开启后仅跳过空桌重试次数上限，不影响计数、空闲等待、开庄失败退避或掉落配额限制。
+**v1.31.2** 新增默认关闭的测试开关 `tenhalf_auto_dealer_ignore_quota`；开启后仅跳过自动开庄的掉落配额拦截，玩家位报名仍受配额限制（本开关未改变掉落守卫语义）。v1.31.1 的「不受重试次数限制」开关为误读需求，已撤回。
 
 **GET 实测字段（active=false 无进行中牌局）**：`game.active/canStart`、`game.gameCreation{paused,canCreate,message,updatedAtMs,updatedBy}`（全局开局开关）、`game.limits{minAmount:100,maxAmount:10000,maxPlayers:10}`、`game.lastResult` 与 `game.history[]`（roundId/amount/dealer/dealerSource/settledAtMs/settlement{dealerDisplayName,dealerSource,dealerHandLabel,dealerDelta,rakeTotal,self,results[]{displayName,source,handLabel,resultText,delta}}）。
 
