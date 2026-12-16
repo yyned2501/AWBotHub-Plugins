@@ -101,6 +101,10 @@
 | 开庄创建牌桌 | `POST /api/portal/tenhalf/start` | `{requestKey, amount}`（amount=单人下注上限 100–10000） | 前端源码，POST 待验证；开庄需备本局上限 10 倍本金，报名面板同步 TG 官群 |
 | 牌局动作 | `POST /api/portal/tenhalf/action` | `{requestKey, action, amount?}`；`action` ∈ `join`（下注报名，需 amount ∈ [limits.minAmount, game.amount]）/`hit`（要牌）/`stand`（停牌）/`fold`（认输） | 前端源码，POST 待验证；`status` 也出现在 actions 中但前端过滤不展示 |
 
+**v1.31.0 自动开庄（默认关闭）**：使用 `POST /api/portal/tenhalf/start`，按门户前端源码契约发送 `{requestKey, amount}`。**待实测**；实测后回填成功/失败回包与新局号字段。
+
+空桌自动结束的回包形态待实测（是否有 `settlement`、`results[]` 是否为空）。
+
 **GET 实测字段（active=false 无进行中牌局）**：`game.active/canStart`、`game.gameCreation{paused,canCreate,message,updatedAtMs,updatedBy}`（全局开局开关）、`game.limits{minAmount:100,maxAmount:10000,maxPlayers:10}`、`game.lastResult` 与 `game.history[]`（roundId/amount/dealer/dealerSource/settledAtMs/settlement{dealerDisplayName,dealerSource,dealerHandLabel,dealerDelta,rakeTotal,self,results[]{displayName,source,handLabel,resultText,delta}}）。
 
 **active=true 时字段（前端渲染源码，待实测验证）**：`roundId/phase`（`signup` 报名中 → `dealer_draw` 庄家抓牌 → `player_draw` 玩家抓牌 → `settled` 已结算）、`amount`（单人下注上限）、`deadlineAtMs`（阶段倒计时）、`dealer`、`players[]`（`isSelf/folded/bust/dealer/ai/source/displayName/status/cardCount/betAmount`，source 含 app/web/telegram/ai）、`actions[]`、`self{cards[],total,status}`。

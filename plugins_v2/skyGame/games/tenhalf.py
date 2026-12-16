@@ -1,13 +1,18 @@
 # -*- coding: utf-8 -*-
 # 天空游戏 · 十点半：hdsky 门户十点半自动参与
 #
-# 契约来源：GET /api/portal/tenhalf 实测（2026-08-17）；POST /api/portal/tenhalf/action
-# 来自门户前端 portal-games.js（v20260806-19）源码，尚未实测——因此所有响应都防御性解析、
+# 契约来源：GET /api/portal/tenhalf 实测（2026-08-17）；POST /action、/start
+# 来自门户前端 portal-games.js（v20260806-19）源码，尚未实测——因此响应防御性解析、
 # 失败收敛为日志 + 一次性通知，可配合全局设置的门户调试记录（hdsky_debug）核对实际请求。
 #
 # 牌局流程：signup(报名下注) → dealer_draw(庄家抓牌) → player_draw(玩家抓牌) → settled
 # 规则：目标 10.5 点，超点爆牌，点数大于庄家即赢、赢面扣 1% 抽水；
-# 开庄需备本局上限 10 倍本金，插件只玩玩家位、不开庄。
+# 开庄需备本局上限 10 倍本金且庄家不领游戏掉落。自动开庄默认关；无人开局达等待时间且
+# 掉落未满才开庄，失败退避 60 秒。庄家仅按门户动作抓牌；平局庄家赢、五小赢 ×5。
+# 庄家位用全局庄家画像代理对手，单玩家 EV 足够（N × 单玩家 EV 不改变最优动作）；
+# 不做多玩家联合 EV、玩家画像或余额预检，不改玩家位原行为及掉落守卫语义。
+# 开庄及庄家抓牌过程只记日志，失败按通知开关告警；自己的庄家局不写画像，按 dealerDelta 入账。
+# 庄家空桌活跃期间清掉空闲计时，结束后的首次空闲轮询重新计时；重开仍等待配置的空闲秒数。
 # 倍数机制（2026-08-18 实测）：结算文案带 ×N 倍数（如「下注 100 ×5」）——
 # 「玩家/庄家 5 小」（5 张不爆）×5 坐实；爆牌/输局也出现过 ×2/×5，
 # 推测倍数由手牌张数成就驱动且全桌适用（具体规则待更多样本确认）。
@@ -21,7 +26,7 @@
 #   名单为空则满了就不再新报名。勾选「指定庄家始终生效」（tenhalf_dealer_always）则
 #   回到 v1.24.0 专打语义：无论配额满不满都只打名单里的庄家。
 # 推送策略：全程不推送（v1.28.5 停结算推送、v1.29.0 停报名推送），报名/决策/结算只记运行日志；
-#   tenhalf_notify 现在只管报名失败与轮询异常两类告警
+#   tenhalf_notify 只管报名失败、开庄失败与轮询异常告警
 #   结算后若有本局决策轨迹，用平台 AI 在群聊总结「心路历程」（v1.23.15 起、v1.23.16 抽成
 #   games/ai_review.py 通用模块）：赢了炫决策、输了吐槽庄家运气好（带庄家简称）；
 #   prompt 只喂动作序列与输赢，绝不含 EV 数值；平台无 AI/失败静默跳过，不阻塞结算
@@ -63,7 +68,9 @@ from __future__ import annotations
 
 import datetime
 import json
+import math
 import re
+from time import time
 
 from . import ai_review, drop_guard, hdsky_auth
 from .hdsky import HdskyClient, request_key, resolve_proxy
@@ -71,6 +78,7 @@ from .hdsky import HdskyClient, request_key, resolve_proxy
 _TARGET = 10.5
 _STATE_PATH = "/api/portal/tenhalf"
 _ACTION_PATH = "/api/portal/tenhalf/action"
+_START_PATH = "/api/portal/tenhalf/start"
 
 # 牌堆先验：J/Q/K=0.5 共 12 张，A-10 各 4 张
 _DECK = [0.5] * 12 + [float(v) for v in range(1, 11) for _ in range(4)]
@@ -83,6 +91,14 @@ _JOIN_FAIL_KEY = "tenhalf:join_fail_round"
 # 最近一次报名成功的局号：停牌后若活跃局已翻篇而结算没被 lastResult 抓到
 # （快速局 settled 窗口短于轮询间隔），按它去 history[] 补扫结算。
 _JOINED_ROUND_KEY = "tenhalf:joined_round"
+_IDLE_SINCE_KEY = "tenhalf:idle_since"
+_DEALER_ROUND_KEY = "tenhalf:dealer_round"
+_LAST_DEALER_ROUND_KEY = "tenhalf:last_dealer_round"
+_DEALER_EMPTY_KEY = "tenhalf:dealer_empty"
+_DEALER_PLAYERS_SEEN_KEY = "tenhalf:dealer_players_seen"
+_DEALER_EMPTY_LIMIT_LOG_KEY = "tenhalf:dealer_empty_limit_log"
+_DEALER_START_FAIL_KEY = "tenhalf:dealer_start_fail"
+_DEALER_START_BACKOFF = 60
 # history 补扫只看最近几条（漏掉的总是紧邻的上一局，不用全量扫）
 _HISTORY_SCAN_CAP = 10
 # 庄家手牌张数暂存：结算里只有点数没有张数，轮询时按 roundId 记观察到的最大张数，
@@ -260,23 +276,30 @@ def _decide(
     return "hit", f"点数 {total:g} < 阈值 {threshold:g}，爆牌概率 {_bust_prob(total):.0%}"
 
 
-def _stand_ev(total: float, p_bust: float, samples: list[float]) -> float:
-    """停牌 EV（单位下注）：庄家爆牌或点数低于我赢，同点庄家赢。"""
-    if not samples:
-        return 2.0 * p_bust - 1.0  # 只有爆率没有点数样本：爆即赢、否则输
-    below = sum(1 for x in samples if x < total)
-    p_win = p_bust + (1.0 - p_bust) * below / len(samples)
+def _stand_ev(total: float, p_bust: float, samples: list[float], as_dealer: bool = False) -> float:
+    """停牌 EV（单位下注）：对手爆牌或点数更低则赢，平局算庄家赢。"""
+    p_win = p_bust  # 没有点数样本时，只有对手爆牌才赢
+    if samples:
+        below = sum(1 for x in samples if x < total or (as_dealer and x == total))
+        p_win += (1.0 - p_bust) * below / len(samples)
+    if as_dealer:
+        return _WIN_NET * p_win - (1.0 - p_win)
     return 2.0 * p_win - 1.0
 
 
 def _five_stand_ev(
-    five_small: bool, five_bust_p: float | None, total: float, p_bust: float, samples: list[float]
+    five_small: bool,
+    five_bust_p: float | None,
+    total: float,
+    p_bust: float,
+    samples: list[float],
+    as_dealer: bool = False,
 ) -> float:
     """庄家 5 张时的停牌 EV（v1.23.13）：决策时庄家爆否不可知，与普通对局一样按
     「5张」桶条件分布赌：P(爆)×赢 +0.99 - P(五小)×输 -5；桶无样本才保守按五小
     定局 -5（此时认输 -1 兜底）；非五小场景回归 _stand_ev。"""
-    if not five_small:
-        return _stand_ev(total, p_bust, samples)
+    if as_dealer or not five_small:
+        return _stand_ev(total, p_bust, samples, as_dealer=as_dealer)
     if five_bust_p is not None:
         return _WIN_NET * five_bust_p - _FIVE_SMALL_MULT * (1.0 - five_bust_p)
     return -_FIVE_SMALL_MULT
@@ -290,6 +313,7 @@ def _ev_play(
     memo: dict,
     five_small: bool = False,
     five_bust_p: float | None = None,
+    as_dealer: bool = False,
 ) -> float:
     """状态 (total, cards) 起最优打法的 EV（单位下注），memo 记忆化。
 
@@ -303,14 +327,16 @@ def _ev_play(
     庄家爆才恢复正常（爆 -1、五小 +5）——p=1 退化普通、p=0 退化五小定局；
     five_bust_p=None（无样本）时爆牌/五小按普通、停牌保守五小定局 -5。
     """
-    key = (round(total * 2), cards)
+    if as_dealer and total > _TARGET:
+        return -1.0
+    key = (round(total * 2), cards, as_dealer)
     if key in memo:
         return memo[key]
     if cards >= 5:
         memo[key] = _FIVE_SMALL_MULT  # 五小直接赢 ×5
         return _FIVE_SMALL_MULT
-    ev_stand = _five_stand_ev(five_small, five_bust_p, total, p_bust, samples)
-    conditioned = five_small and five_bust_p is not None
+    ev_stand = _five_stand_ev(five_small, five_bust_p, total, p_bust, samples, as_dealer=as_dealer)
+    conditioned = not as_dealer and five_small and five_bust_p is not None
     ev_hit = 0.0
     for v in _DECK:
         t2 = total + v
@@ -327,7 +353,7 @@ def _ev_play(
             else:
                 ev_hit += _FIVE_SMALL_MULT
         else:
-            ev_hit += _ev_play(t2, cards + 1, p_bust, samples, memo, five_small=five_small, five_bust_p=five_bust_p)
+            ev_hit += _ev_play(t2, cards + 1, p_bust, samples, memo, five_small, five_bust_p, as_dealer=as_dealer)
     ev_hit /= len(_DECK)
     best = max(ev_stand, ev_hit)
     memo[key] = best
@@ -343,15 +369,15 @@ def _dealer_lookup(dealers: dict, name: str, dealer_key: str) -> dict:
     return dealers.get(name) or {}
 
 
-def _global_dealer_entry(dealers: dict, dealer_key: str, name: str) -> dict:
+def _global_dealer_entry(dealers: dict, dealer_key: str = "", name: str | None = None) -> dict:
     """其余所有庄家的画像合计（排除本人），样本不足的新庄家用它代表（v1.23.10）。
 
-    v1.23.20：点数计数按 counts 全量合并（旧 totals 数据经 _holder_counts 动态转换）。
+    庄家位不传身份，全量合并作玩家分布代理；点数计数按 counts 合并（兼容旧 totals）。
     """
     merged: dict = {}
     skip = dealer_key or name
     for key, entry in dealers.items():
-        if key == skip or key == name or (entry.get("name") or "") == name:
+        if name is not None and (key == skip or key == name or (entry.get("name") or "") == name):
             continue  # 排除本人（稳定 id 键 / displayName 键 / 展示名）
         merged["rounds"] = int(merged.get("rounds", 0) or 0) + int(entry.get("rounds", 0) or 0)
         merged["busts"] = int(merged.get("busts", 0) or 0) + int(entry.get("busts", 0) or 0)
@@ -420,12 +446,14 @@ def _five_bust_prob(dealers: dict, name: str, dealer_key: str) -> float | None:
     return None
 
 
-def _dealer_dist(dealers: dict, name: str, cards: int | None, dealer_key: str = "") -> tuple[float, list[float]] | None:
+def _dealer_dist(
+    dealers: dict, name: str | None, cards: int | None, dealer_key: str = ""
+) -> tuple[float, list[float]] | None:
     """庄家终局分布 (爆率, 非爆点数样本)：本庄桶(≥3) → 本庄聚合(≥8) → 全局桶(≥3) → 全局聚合(≥8)。
 
-    v1.23.10 起样本不足时用其余所有庄家的画像合计代表，直到本庄画像达标。
+    本庄样本不足时用其余所有庄家的画像合计；庄家位传 name=None、cards=None，仅用全局聚合。
     """
-    entry = _dealer_lookup(dealers, name, dealer_key)
+    entry = _dealer_lookup(dealers, name, dealer_key) if name is not None else {}
     if isinstance(cards, int) and cards > 0:
         bucket = (entry.get("cards") or {}).get(str(cards)) or {}
         r, b, t = _dealer_effective(bucket)
@@ -455,12 +483,14 @@ def _decide_ev(
     dist: tuple[float, list[float]],
     dealer_five_small: bool = False,
     five_bust_p: float | None = None,
+    as_dealer: bool = False,
 ) -> tuple[str | None, str, float | None, float | None, float | None]:
     """EV 决策（v1.21.0）：停牌 EV 对要牌 EV 递推择优，返回 (action, reason, ev_hit, ev_stand, ev_fold)。
 
     ev_* 为各选择的单位下注期望（供结算推送决策轨迹展示）；
     非 EV 路径（庄家已爆/我方已五小/门户未开放）无 EV 数值，返回 None。
-    dist 是庄家终局分布；庄家点数可见时退化为点质量分布（结果确定）。
+    dist 是对手终局分布；庄家点数可见时退化为点质量分布（结果确定）。
+    我方做庄时平局赢、不使用对手五小条件分布。
     dealer_five_small（庄家 5 张，v1.23.11）：停牌 EV 按「5张」桶条件分布
     （P(爆)×+0.99 - P(五小)×-5，v1.23.13）算；要牌递推奖惩同样按条件分布加权
     （v1.23.14：爆牌 5-4×p、成五小 10×p-5——五小互碰庄家通吃输 ×5）。
@@ -473,6 +503,8 @@ def _decide_ev(
     can_stand = "stand" in actions
     if not can_hit and not can_stand and "fold" not in actions:
         return None, "门户未开放任何动作", None, None, None
+    if as_dealer and total > _TARGET:
+        return None, "我方庄家已爆牌", None, None, None
     if dealer_bust:
         if can_stand:
             return "stand", "庄家已爆牌，停牌即赢", None, None, None
@@ -486,7 +518,8 @@ def _decide_ev(
     else:
         p_bust, samples = dist
     memo: dict = {}
-    ev_stand = _five_stand_ev(dealer_five_small, five_bust_p, total, p_bust, samples)
+    dealer_five_small = dealer_five_small and not as_dealer
+    ev_stand = _five_stand_ev(dealer_five_small, five_bust_p, total, p_bust, samples, as_dealer=as_dealer)
     # v1.23.14 认输时机（用户实测规则）：①拿了牌就没有认输了（只有继续拿牌/停牌）
     # → 认输只在首手（我方 0 张）可选；②只有停牌 EV ≤ -1（不优于认输）才认输止损，
     # 停牌 EV > -1 时在拿牌/停牌间择优，认输不参与对比
@@ -510,7 +543,7 @@ def _decide_ev(
                 ev_hit += _FIVE_SMALL_MULT
         else:
             ev_hit += _ev_play(
-                t2, cards + 1, p_bust, samples, memo, five_small=dealer_five_small, five_bust_p=five_bust_p
+                t2, cards + 1, p_bust, samples, memo, dealer_five_small, five_bust_p, as_dealer=as_dealer
             )
     ev_hit /= len(_DECK)
     if can_fold and ev_stand <= -1.0:
@@ -982,32 +1015,66 @@ async def _safe_notify(ctx: object, message: str, **kwargs: object) -> None:
         ctx.log.warning("十点半通知发送失败（渠道暂不可用）: %r", e)
 
 
-async def _settle_round(ctx: object, cfg: dict, rid: object, settlement: dict) -> None:
-    """入账一局结算：记庄家画像；我方参局则累计战绩。
+def _dealer_empty_count(ctx: object) -> int:
+    """读取连续空桌次数，兼容缺失或损坏的 KV。"""
+    return max(0, _int_or(_load_json(ctx.kv, _DEALER_EMPTY_KEY).get("count")) or 0)
+
+
+def _finish_dealer_round(ctx: object, rid: object, settlement: object) -> None:
+    """结束已确认的本方庄家局，按观察人数和结算结果更新连续空桌次数。"""
+    seen = _int_or(ctx.kv.get(_DEALER_PLAYERS_SEEN_KEY, 0))
+    results = settlement.get("results", []) if isinstance(settlement, dict) else None
+    if (seen is not None and seen > 0) or (isinstance(results, list) and results):
+        ctx.kv.set(_DEALER_EMPTY_KEY, json.dumps({"count": 0}))
+        if settlement is None:
+            ctx.log.warning("庄家局 #%s 未见结算", rid)
+    elif seen == 0 and (settlement is None or results == []):
+        count = _dealer_empty_count(ctx) + 1
+        ctx.kv.set(_DEALER_EMPTY_KEY, json.dumps({"count": count}))
+        ctx.log.info("十点半 #%s 空桌结束（无人报名），连续空桌 %d 次", rid, count)
+    ctx.kv.delete(_DEALER_ROUND_KEY)
+    ctx.kv.delete(_DEALER_PLAYERS_SEEN_KEY)
+
+
+async def _settle_round(ctx: object, cfg: dict, rid: object, settlement: object) -> None:
+    """入账一局结算：只记他人庄家画像；我方参局则累计战绩。
 
     v1.28.5：不再推送结算表格（此前重复推送根因是 V2 异步存储令去重失效，已由同步
     KV 外观层修复；用户明确要求结算不推送）。结算仍入账、记画像、写运行日志；本局
     有决策轨迹时交给 AI 评价生成心路历程（「AI 评价」分组独立开关）。
     """
     dealer_cards, observed_key = _pop_dealer_obs(ctx, rid)
-    _record_dealer(ctx, settlement, cards=dealer_cards, dealer_key=observed_key or "")
-    me = settlement.get("self") or {}
-    if not me:
-        return  # 本局未参与：只记庄家画像
-    delta = int(me.get("delta", 0) or 0)
+    rid_no = _round_no(rid)
+    if rid_no >= 0 and rid_no == _round_no(ctx.kv.get(_DEALER_ROUND_KEY)):
+        _finish_dealer_round(ctx, rid, settlement)
+        raw_delta = settlement.get("dealerDelta") if isinstance(settlement, dict) else None
+        delta = _int_or(raw_delta)
+        if delta is None:
+            if settlement is not None:
+                ctx.log.warning("十点半 #%s 庄家结算缺少有效的 dealerDelta，不入账", rid)
+            return
+        opponent, result_text = "玩家", ""
+    else:
+        settlement = settlement if isinstance(settlement, dict) else {}
+        _record_dealer(ctx, settlement, cards=dealer_cards, dealer_key=observed_key or "")
+        me = settlement.get("self") or {}
+        if not me:
+            return  # 本局未参与：只记庄家画像
+        delta = int(me.get("delta", 0) or 0)
+        opponent = str(settlement.get("dealerDisplayName") or settlement.get("dealer") or "").strip()
+        result_text = str(me.get("resultText") or "")
     _update_stats(ctx, delta)
-    ctx.log.info("十点半 #%s 结算 %+d 银元（%s）", rid, delta, me.get("resultText") or "")
+    ctx.log.info("十点半 #%s 结算 %+d 银元（%s）", rid, delta, result_text)
     steps = _pop_decision_log(ctx, rid)  # 消费暂存，避免堆积
     if steps:
         # AI 评价：有决策轨迹才总结，赢/输/平各口吻，不含 EV；开关/目标群在「AI 评价」分组控制
-        dealer_name = str(settlement.get("dealerDisplayName") or settlement.get("dealer") or "").strip()
         await ai_review.review(
             ctx,
             cfg,
             "tenhalf",
             delta,
-            str(me.get("resultText") or ""),
-            opponent=dealer_name,
+            result_text,
+            opponent=opponent,
             actions=steps,
             rid=rid,
             labels=_ACTION_LABELS,
@@ -1016,12 +1083,25 @@ async def _settle_round(ctx: object, cfg: dict, rid: object, settlement: dict) -
 
 async def _handle_settlement(ctx: object, cfg: dict, game: dict) -> None:
     """lastResult 每局只处理一次（roundId 去重），委托 _settle_round 入账。"""
-    last = game.get("lastResult") or {}
-    rid = last.get("roundId")
-    if rid in (None, "") or str(ctx.kv.get(_LAST_ROUND_KEY, "")) == str(rid):
+    last = game.get("lastResult")
+    if not isinstance(last, dict):
         return
-    ctx.kv.set(_LAST_ROUND_KEY, str(rid))
-    await _settle_round(ctx, cfg, rid, last.get("settlement") or {})
+    rid = last.get("roundId")
+    if rid in (None, ""):
+        return
+    rid_no = _round_no(rid)
+    # 开庄前快照可能仍带上一局号；已结算的局不得换角色重记。
+    seen = ctx.kv.get(_LAST_ROUND_KEY, "")
+    if str(seen) == str(rid) or 0 <= rid_no == _round_no(ctx.kv.get(_LAST_DEALER_ROUND_KEY, "")):
+        return
+    if 0 <= rid_no == _round_no(ctx.kv.get(_DEALER_ROUND_KEY)):
+        marker = _LAST_DEALER_ROUND_KEY
+        if rid_no == _round_no(seen) or rid_no < _round_no(ctx.kv.get(marker, "")):
+            return
+    else:
+        marker = _LAST_ROUND_KEY
+    ctx.kv.set(marker, str(rid))
+    await _settle_round(ctx, cfg, rid, last.get("settlement"))
 
 
 def _round_no(v: object) -> int:
@@ -1032,32 +1112,71 @@ def _round_no(v: object) -> int:
         return -1
 
 
-async def _catch_up_settlement(ctx: object, cfg: dict, game: dict) -> None:
+async def _catch_up_settlement(ctx: object, cfg: dict, game: dict, as_dealer: bool = False) -> None:
     """用 history[] 补扫被 lastResult 漏掉的结算（v1.19.1）。
 
     快速局停牌后 5 秒内就开下一局报名，settled 窗口可能短于轮询间隔：
     lastResult 只在窗口内可见，错过就永久错过（线上 08-18 连丢 5 局结算推送）。
-    history[] 带完整结算数据，按最近报名局号回查；history 也没有时降级推送
-    兜底（盈亏未知，战绩不入账），保证每局报名后必有结束推送。
+    history[] 带完整结算数据，按最近报名或坐庄局号回查；缺少结算只记日志，不入账。
     """
-    joined = ctx.kv.get(_JOINED_ROUND_KEY, "")
+    joined = ctx.kv.get(_DEALER_ROUND_KEY if as_dealer else _JOINED_ROUND_KEY, "")
+    marker = _LAST_DEALER_ROUND_KEY if as_dealer else _LAST_ROUND_KEY
+    joined_no = _round_no(joined)
     # 数字比较而非相等比较：_handle_settlement 可能已入账更大的局号（lastResult 推进），
     # 相等比较会永远不成立——history 里还有 joined 时每轮重复入账，
     # 翻篇后每轮兜底推送并把 last_round 回退成小值（v1.23.2 修复重复统计）
-    if not joined or _round_no(joined) <= _round_no(ctx.kv.get(_LAST_ROUND_KEY, "")):
+    if not joined or joined_no <= _round_no(ctx.kv.get(marker, "")):
         return
     active_rid = game.get("roundId") if game.get("active") else None
-    if active_rid is not None and str(active_rid) == str(joined):
+    last = game.get("lastResult") if as_dealer else None
+    if as_dealer:
+        if joined_no == _round_no(ctx.kv.get(_LAST_ROUND_KEY, "")):
+            return  # 开庄前快照仍指向已处理的上一局
+        last_rid = last.get("roundId") if isinstance(last, dict) else None
+        if joined_no in (_round_no(active_rid), _round_no(last_rid)):
+            return  # 庄家局还在进行中，或将由 lastResult 处理
+    elif active_rid is not None and str(active_rid) == str(joined):
         return  # 报名的局还在进行中
-    for entry in (game.get("history") or [])[-_HISTORY_SCAN_CAP:]:
-        if not isinstance(entry, dict) or str(entry.get("roundId")) != str(joined):
+    raw_history = game.get("history")
+    history = raw_history if isinstance(raw_history, list) else []
+    for entry in history if as_dealer else history[-_HISTORY_SCAN_CAP:]:
+        if not isinstance(entry, dict):
             continue
-        ctx.kv.set(_LAST_ROUND_KEY, str(joined))
-        await _settle_round(ctx, cfg, joined, entry.get("settlement") or {})
+        entry_rid = entry.get("roundId")
+        matches = _round_no(entry_rid) == joined_no if as_dealer else str(entry_rid) == str(joined)
+        if not matches:
+            continue
+        settled_rid = entry_rid if as_dealer else joined
+        ctx.kv.set(marker, str(settled_rid))
+        await _settle_round(ctx, cfg, settled_rid, entry.get("settlement"))
+        return
+    if as_dealer:
+        # 只在明确空闲且两处都没有本局时收尾；畸形响应无法排除结算，留待下一轮。
+        if (
+            game.get("active") is False
+            and (last is None or isinstance(last, dict))
+            and (raw_history is None or isinstance(raw_history, list))
+            and all(isinstance(entry, dict) and _round_no(entry.get("roundId")) >= 0 for entry in history)
+        ):
+            ctx.kv.set(marker, str(joined))
+            _finish_dealer_round(ctx, joined, None)
         return
     # history 也没有该条（窗口太短/响应缺字段）：标记已处理，仅记日志（结算不推送）
-    ctx.kv.set(_LAST_ROUND_KEY, str(joined))
+    ctx.kv.set(marker, str(joined))
     ctx.log.warning("十点半 #%s 已翻篇但 lastResult/history 均未见结算", joined)
+
+
+def _portal_action_result(response: object, *, include_transport_error: bool = False) -> tuple[bool, str]:
+    """门户动作回包以 result.ok 为准，缺少时才回退顶层 ok。"""
+    if not isinstance(response, dict):
+        return False, "门户响应不是对象"
+    nested = response.get("result")
+    result = nested if isinstance(nested, dict) else {}
+    ok = bool(result.get("ok", response.get("ok", False)))
+    msg = result.get("message") or response.get("error")
+    if not msg and include_transport_error:
+        msg = response.get("_error")
+    return ok, str(msg or "未知")
 
 
 async def _try_join(ctx: object, cfg: dict, client: HdskyClient, game: dict, limits: dict) -> None:
@@ -1065,16 +1184,112 @@ async def _try_join(ctx: object, cfg: dict, client: HdskyClient, game: dict, lim
     rid = game.get("roundId")
     amount = _join_amount(cfg, game, limits)
     r = await client.post(_ACTION_PATH, {"action": "join", "amount": amount, "requestKey": request_key()})
-    result = r.get("result", {}) or {}
-    if result.get("ok", r.get("ok", False)):
+    ok, msg = _portal_action_result(r)
+    if ok:
         ctx.kv.set(_JOINED_ROUND_KEY, str(rid))  # 记录报名局号，供结算补扫定位
         ctx.log.info("加入十点半 #%s（下注 %s，单桌上限 %s）", rid, amount, game.get("amount"))
         return
     ctx.kv.set(_JOIN_FAIL_KEY, str(rid))
-    msg = result.get("message") or r.get("error") or "未知"
     ctx.log.warning("十点半报名失败 #%s: %s", rid, msg)
     if cfg.get("tenhalf_notify", True):
         await _safe_notify(ctx, f"🎲 十点半报名失败: {msg}", level="warning", category="十点半")
+
+
+def _finite_float(value: object) -> float | None:
+    """读取门户数值或 KV 时间戳；缺失、布尔和非有限值均不可用。"""
+    if not isinstance(value, (str, int, float)) or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _int_or(value: object, default: int | None = None) -> int | None:
+    """配置或门户整数缺失、非法时取默认值。"""
+    if not isinstance(value, (str, int, float)) or isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (ValueError, OverflowError):
+        return default
+
+
+async def _maybe_start_dealer(ctx: object, cfg: dict, client: HdskyClient, game: dict, quota_full: bool) -> None:
+    """维护空闲计时，并在门户允许、掉落未满且退避已过时开庄。"""
+    idle_raw = ctx.kv.get(_IDLE_SINCE_KEY)
+    if game.get("active"):
+        if idle_raw is not None:
+            ctx.kv.delete(_IDLE_SINCE_KEY)
+            ctx.kv.delete(_DEALER_EMPTY_LIMIT_LOG_KEY)
+        return
+    if game.get("active") is not False:
+        return
+    now = time()
+    idle_since = _finite_float(idle_raw)
+    if idle_since is None or not 0 <= idle_since <= now:
+        ctx.kv.set(_IDLE_SINCE_KEY, now)
+        return
+    if not cfg.get("tenhalf_enabled") or not cfg.get("tenhalf_auto_dealer_enabled"):
+        return
+    if game.get("canStart") is not True or quota_full:
+        return
+    creation = game.get("gameCreation")
+    if not isinstance(creation, dict):
+        creation = {}
+    if "paused" not in creation or "canCreate" not in creation:
+        ctx.log.debug("十点半开庄状态缺少 gameCreation 字段，以 canStart 为准")
+    if creation.get("paused") or creation.get("canCreate") is False:
+        return
+    idle_cfg = _int_or(cfg.get("tenhalf_auto_dealer_idle") or 30)
+    idle = max(10, min(idle_cfg if idle_cfg is not None else 30, 300))
+    count = _dealer_empty_count(ctx)
+    retry_cfg = _int_or(cfg.get("tenhalf_auto_dealer_max_retries"))
+    retry_limit = max(0, min(retry_cfg if retry_cfg is not None else 3, 20))
+    if count > 0 and count >= retry_limit:
+        if ctx.kv.get(_DEALER_EMPTY_LIMIT_LOG_KEY) != str(idle_since):
+            ctx.kv.set(_DEALER_EMPTY_LIMIT_LOG_KEY, str(idle_since))
+            ctx.log.info("十点半连续空桌 %d 次已达上限，暂停自动开庄", count)
+        return
+    failed_at = _finite_float(_load_json(ctx.kv, _DEALER_START_FAIL_KEY).get("at"))
+    if now - idle_since < idle or (failed_at is not None and 0 <= now - failed_at < _DEALER_START_BACKOFF):
+        return
+
+    limits = game.get("limits")
+    if not isinstance(limits, dict):
+        limits = {}
+    lo = _int_or(limits.get("minAmount"), 100) or 100
+    hi = _int_or(limits.get("maxAmount"), 10000) or 10000
+    amount_cfg = _int_or(cfg.get("tenhalf_auto_dealer_amount") or 100)
+    amount = max(lo, min(amount_cfg if amount_cfg is not None else 100, hi))
+    response = await client.post(_START_PATH, {"amount": amount, "requestKey": request_key()})
+    ok, msg = _portal_action_result(response, include_transport_error=True)
+    if ok:
+        # 空闲快照可能指向别人的上一局，只用比快照及已结算局更新的回包局号。
+        last = game.get("lastResult")
+        previous = max(
+            _round_no(game.get("roundId")),
+            _round_no(last.get("roundId") if isinstance(last, dict) else None),
+            _round_no(ctx.kv.get(_LAST_ROUND_KEY)),
+            _round_no(ctx.kv.get(_LAST_DEALER_ROUND_KEY)),
+        )
+        rid = ""
+        for item in (response.get("result"), response.get("game"), response):
+            value = item.get("roundId") if isinstance(item, dict) else None
+            if _round_no(value) > previous:
+                rid = str(value)
+                break
+        ctx.kv.set(_DEALER_ROUND_KEY, rid)  # 未取到新局号时，等后续轮询确认庄家身份
+        ctx.kv.set(_DEALER_PLAYERS_SEEN_KEY, 0)
+        ctx.kv.delete(_IDLE_SINCE_KEY)
+        ctx.kv.delete(_DEALER_EMPTY_LIMIT_LOG_KEY)
+        ctx.log.info("十点半自动开庄成功（单人下注上限 %s）", amount)
+        return
+    ctx.log.warning("十点半自动开庄失败: %s", msg)
+    ctx.kv.set(_DEALER_START_FAIL_KEY, json.dumps({"at": time(), "msg": msg}, ensure_ascii=False))
+    if cfg.get("tenhalf_notify"):
+        await _safe_notify(ctx, f"🎲 十点半自动开庄失败: {msg}", level="warning", category="十点半")
 
 
 async def _submit_action(
@@ -1095,34 +1310,111 @@ async def _submit_action(
         ctx.log.debug("十点半决策未变化（%s），不重复提交", sig)
         return
     r = await client.post(_ACTION_PATH, {"action": action, "requestKey": request_key()})
-    result = r.get("result", {}) or {}
-    if not result.get("ok", r.get("ok", False)):
-        msg = result.get("message") or r.get("error") or "未知"
+    ok, msg = _portal_action_result(r)
+    if not ok:
         ctx.log.warning("十点半 %s 失败 #%s: %s", action, rid, msg)
         return
     ctx.kv.set(_LAST_ACTION_KEY, sig)
     label = _ACTION_LABELS.get(action, action)
     ctx.log.info("十点半 #%s %s（点数 %g，%s）", rid, label, total, reason)
-    _record_decision(ctx, rid, total, (game.get("self") or {}).get("cards"), action, ev_hit, ev_stand, ev_fold)
+    self_info = game.get("self")
+    cards = self_info.get("cards") if isinstance(self_info, dict) else None
+    _record_decision(ctx, rid, total, cards, action, ev_hit, ev_stand, ev_fold)
+
+
+async def _draw_as_dealer(
+    ctx: object, cfg: dict, client: HdskyClient, game: dict, dealer: dict, actions: list[str]
+) -> None:
+    """庄家先抓牌，未知玩家手牌以全局分布代理；全过程只提交门户开放的动作。"""
+    if game.get("phase") != "dealer_draw" or not isinstance(actions, list):
+        return
+    actions = [action for action in actions if action in ("hit", "stand")]
+    if not actions:
+        return
+    rid = game.get("roundId")
+    self_info = game.get("self")
+    self_info = self_info if isinstance(self_info, dict) else {}
+    total = _finite_float(self_info.get("total"))
+    if total is None:
+        total = _finite_float(dealer.get("total"))
+    if total is None:
+        match = _POINT_RE.search(str(dealer.get("status") or ""))
+        total = _finite_float(match.group(1)) if match else None
+    if total is None:
+        ctx.log.debug("十点半 #%s 读不到我方庄家点数，跳过本轮", rid)
+        return
+    if total > _TARGET:
+        return
+    raw_cards = self_info.get("cards")
+    cards = len(raw_cards) if isinstance(raw_cards, list) else max(0, _int_or(dealer.get("cardCount")) or 0)
+    dist = _dealer_dist(_load_json(ctx.kv, _DEALERS_KEY), None, None)
+    if dist is not None or cards >= 5:
+        action, reason, ev_hit, ev_stand, _ = _decide_ev(
+            total, cards, actions, False, None, dist or (0.0, []), as_dealer=True
+        )
+    else:
+        threshold = float(cfg.get("tenhalf_stand_threshold", 8) or 8)
+        action, reason = _decide(total, actions, False, None, threshold)
+        ev_hit = ev_stand = None
+    if action is None:
+        ctx.log.debug("十点半 #%s 庄家本轮不动作: %s", rid, reason)
+        return
+    await _submit_action(ctx, client, game, action, reason, total, ev_hit=ev_hit, ev_stand=ev_stand)
 
 
 async def _once(ctx: object, cfg: dict, client: HdskyClient) -> None:
     """单次轮询：先消化上一局结算，再按当前阶段做一个动作。"""
     data = await client.get(_STATE_PATH)
+    if not isinstance(data, dict):
+        ctx.log.debug("十点半状态响应不是对象，跳过本轮")
+        return
     if "_error" in data:
         ctx.log.warning("十点半状态请求失败: %s", data["_error"] or "未知网络错误")
         client.reset_csrf()
         return
-    game = data.get("game") or {}
-    players = game.get("players") or []
+    game = data.get("game")
+    if not isinstance(game, dict):
+        return
+    raw_players = game.get("players")
+    players = raw_players if isinstance(raw_players, list) else []
     self_p = next((p for p in players if isinstance(p, dict) and p.get("isSelf")), None)
+    dealer_p = game.get("dealer")
+    own_dealer = None
+    if game.get("active") is True:
+        if isinstance(dealer_p, dict) and (dealer_p.get("isSelf") or dealer_p.get("self")):
+            own_dealer = dealer_p
+        else:
+            own_dealer = next((p for p in players if isinstance(p, dict) and p.get("isSelf") and p.get("dealer")), None)
+    rid = game.get("roundId")
+    rid_no = _round_no(rid) if own_dealer is not None else -1
+    tracked = _round_no(ctx.kv.get(_DEALER_ROUND_KEY)) if rid_no >= 0 else -1
+    count = 0
+    if rid_no >= 0 and rid_no > _round_no(ctx.kv.get(_LAST_DEALER_ROUND_KEY)):
+        count = sum(1 for p in players if isinstance(p, dict) and not (p.get("isSelf") or p.get("dealer")))
+        if tracked < 0:
+            ctx.kv.set(_DEALER_ROUND_KEY, str(rid))  # 回包无局号时，轮询中明确的庄家身份可校准
+            ctx.kv.set(_DEALER_PLAYERS_SEEN_KEY, count)
+        elif tracked == rid_no and count > (_int_or(ctx.kv.get(_DEALER_PLAYERS_SEEN_KEY)) or 0):
+            # 同一快照可能同时包含玩家和结算，必须先记录人数。
+            ctx.kv.set(_DEALER_PLAYERS_SEEN_KEY, count)
     await _handle_settlement(ctx, cfg, game)
     # lastResult 漏掉的结算用 history[] 回查（快速局 settled 窗口短于轮询间隔）
     await _catch_up_settlement(ctx, cfg, game)
+    await _catch_up_settlement(ctx, cfg, game, as_dealer=True)
     # 名单生效时机（v1.27.0）：默认只在掉落配额满时收窄（未满来者不拒，掉落才是主要收益）；
     # 勾选「指定庄家始终生效」则任何时段都只打名单庄家（v1.24.0 专打语义）
     whitelist = _dealer_whitelist(cfg)
     quota_full = drop_guard.paused(ctx)
+    await _maybe_start_dealer(ctx, cfg, client, game, quota_full)
+    if not game.get("active"):
+        return
+    if own_dealer is not None:
+        if 0 <= tracked != rid_no and rid_no > _round_no(ctx.kv.get(_LAST_DEALER_ROUND_KEY)):
+            # 旧局补扫结束后，再换局号及人数；不能把新桌人数算进上一局。
+            ctx.kv.set(_DEALER_ROUND_KEY, str(rid))
+            ctx.kv.set(_DEALER_PLAYERS_SEEN_KEY, count)
+        await _draw_as_dealer(ctx, cfg, client, game, own_dealer, game.get("actions") or [])
+        return  # 不报名、不观察自己的庄家牌面；配额满时仍打完已开的局
     always = bool(cfg.get("tenhalf_dealer_always", False))
     narrow_to = whitelist if (quota_full or always) else []
     if quota_full and self_p is None and not narrow_to:
@@ -1130,17 +1422,12 @@ async def _once(ctx: object, cfg: dict, client: HdskyClient) -> None:
         # 已报名则照常打完本局。注意此检查必须在结算消化之后——否则刚结束那局切到
         # 新局后 self_p 为空，结算会被暂停检查吞掉永不入账（v1.23.3 修复）
         return
-    if not game.get("active"):
-        return
-
     phase = game.get("phase")
     actions = game.get("actions") or []
     limits = game.get("limits") or {}
-    dealer_p = game.get("dealer")
     if not isinstance(dealer_p, dict):
         # 兼容旧结构：庄家作为 players 成员标记 dealer=True（线上实际是顶层 game.dealer）
         dealer_p = next((p for p in players if isinstance(p, dict) and p.get("dealer")), None)
-    rid = game.get("roundId")
     # 观察庄家手牌张数（按 roundId 取最大值暂存，供结算时配对计入按张数分桶的画像）
     _observe_dealer(ctx, rid, dealer_p)
 

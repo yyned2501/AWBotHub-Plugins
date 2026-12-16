@@ -13,6 +13,7 @@ import time
 
 import pytest
 
+from plugins_v2.skyGame.games import tenhalf
 from plugins_v2.skyGame.games.tenhalf import (
     _bust_prob,
     _catch_up_settlement,
@@ -541,6 +542,15 @@ def test_ev_play_five_small_and_optimality() -> None:
     assert _ev_play(2, 0, 0.3, [8.0] * 7, {}) >= _stand_ev(2, 0.3, [8.0] * 7)
 
 
+def test_dealer_ev_wins_ties_and_ignores_opponent_five_small() -> None:
+    dist = (0.0, [8.0] * 8)
+    assert _stand_ev(8, *dist, as_dealer=True) == pytest.approx(0.99)
+    assert _stand_ev(8, *dist) == -1.0
+    assert _ev_play(8, 5, *dist, {}, as_dealer=True) == 5.0
+    decision = _decide_ev(8, 2, ["hit", "stand", "fold"], False, None, dist, True, 0.0, as_dealer=True)
+    assert decision[0] == "stand" and decision[3] == pytest.approx(0.99) and decision[4] is None
+
+
 def test_dealer_dist_prefers_card_bucket_then_aggregate() -> None:
     dealers = {"涛": {**_EV_DEALER, "cards": {"3": {"rounds": 3, "busts": 1, "totals": [6.0] * 2}}}}
     p_bust, samples = _dealer_dist(dealers, "涛", 3)
@@ -795,6 +805,300 @@ def _pause_drop_guard(ctx: _FakeCtx) -> None:
     ctx.kv.set("dropguard:checked_ts", time.time())
 
 
+# ── 自动开庄 ──
+
+
+@pytest.mark.asyncio
+async def test_auto_dealer_starts_at_idle_boundary(monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx = _FakeCtx()
+    now = 1000.0
+    monkeypatch.setattr(tenhalf, "time", lambda: now, raising=False)
+    cfg = {"tenhalf_enabled": True, "tenhalf_auto_dealer_enabled": True, "tenhalf_auto_dealer_amount": 800}
+    idle = _game(active=False, round_id=777)
+    idle["game"]["limits"] = {"minAmount": 200, "maxAmount": 500}
+    client = _FakeClient(idle, {"ok": True, "roundId": 778})
+    ctx.kv.set("tenhalf:idle_since", "非法时间")
+
+    await _once(ctx, cfg, client)
+    assert float(ctx.kv.get("tenhalf:idle_since")) == now
+    now += 29
+    await _once(ctx, cfg, client)
+    assert client.posts == []
+    now += 1
+    await _once(ctx, cfg, client)
+
+    [(path, body)] = client.posts
+    assert path == "/api/portal/tenhalf/start"
+    assert body == {"amount": 500, "requestKey": body["requestKey"]} and body["requestKey"]
+    assert ctx.kv.get("tenhalf:dealer_round") == "778"
+    assert ctx.kv.get("tenhalf:idle_since") is None
+    assert ctx.notifications == []
+
+
+@pytest.mark.asyncio
+async def test_auto_dealer_does_not_reclassify_previous_player_result() -> None:
+    ctx = _FakeCtx()
+    ctx.kv.set("tenhalf:idle_since", str(time.time() - 30))
+    cfg = {"tenhalf_enabled": True, "tenhalf_auto_dealer_enabled": True}
+    state = _game(active=False, round_id=777, last_result=_last_result())
+    client = _FakeClient(state, {"ok": True, "game": {"roundId": 777}})
+
+    await _once(ctx, cfg, client)
+    assert ctx.kv.get("tenhalf:dealer_round") == ""
+    await _once(ctx, cfg, client)  # 门户暂未刷新，仍返回开庄前的结算。
+
+    stats = json.loads(str(ctx.kv.get("tenhalf:stats")))
+    assert stats["total"] == {"rounds": 1, "net": 198, "wins": 1, "losses": 0}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", [{"ok": True}, {"result": {"ok": True, "roundId": 777}}])
+async def test_auto_dealer_ignores_unprocessed_previous_round_in_history(reply: dict[str, object]) -> None:
+    ctx = _FakeCtx()
+    ctx.kv.set("tenhalf:idle_since", str(time.time() - 30))
+    cfg = {"tenhalf_enabled": True, "tenhalf_auto_dealer_enabled": True}
+    client = _FakeClient(_game(active=False, round_id=777), reply)
+    await _once(ctx, cfg, client)
+
+    later = _game(round_id=778)
+    later["game"]["history"] = [_last_result()]
+    await _once(ctx, cfg, _FakeClient(later, _OK))
+
+    assert (ctx.kv.get("tenhalf:stats"), ctx.kv.get("tenhalf:dealers")) == (None, None)
+    assert len(client.posts) == 1 and ctx.kv.get("tenhalf:dealer_round") == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [
+        ({"result": {"ok": True, "roundId": "780"}}, "780"),
+        ({"ok": True, "game": {"roundId": 780}}, "780"),
+        ({"ok": True, "result": [], "game": "未知", "roundId": 780}, "780"),
+        ({"ok": True, "roundId": 779}, ""),
+        ({"ok": True, "roundId": 778}, ""),
+    ],
+)
+async def test_auto_dealer_accepts_only_new_response_round(reply: dict[str, object], expected: str) -> None:
+    ctx = _FakeCtx()
+    ctx.kv.set("tenhalf:idle_since", str(time.time() - 30))
+    ctx.kv.set("tenhalf:last_round", "779")
+    ctx.kv.set("tenhalf:last_dealer_round", "778")
+    cfg = {"tenhalf_enabled": True, "tenhalf_auto_dealer_enabled": True}
+    client = _FakeClient(_game(active=False, round_id=777), reply)
+
+    await _once(ctx, cfg, client)
+
+    assert len(client.posts) == 1 and ctx.kv.get("tenhalf:dealer_round") == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("settlement", "expected"), [({"results": []}, 1), ({}, 1), ({"results": "未知"}, 0)])
+async def test_empty_dealer_settlement_increments_empty_retry_count(settlement: dict, expected: int) -> None:
+    ctx = _FakeCtx()
+    ctx.kv.set("tenhalf:dealer_round", "777")
+    ctx.kv.set("tenhalf:dealer_empty", '{"count": 0}')
+    settled = _game(active=False, last_result={"roundId": 777, "settlement": settlement})
+
+    await _once(ctx, {}, _FakeClient(settled, _OK))
+
+    assert json.loads(str(ctx.kv.get("tenhalf:dealer_empty"))) == {"count": expected}
+    assert ctx.kv.get("tenhalf:dealer_round") is None
+    assert ctx.kv.get("tenhalf:dealer_players_seen") is None
+    assert any("空桌结束" in msg for _, msg in ctx.log.records) == bool(expected)
+
+
+@pytest.mark.asyncio
+async def test_missing_dealer_settlement_counts_empty_round_only_once() -> None:
+    ctx = _FakeCtx()
+    ctx.kv.set("tenhalf:dealer_round", "777")
+    state = _game(active=False, round_id=778)
+    await _once(ctx, {}, _FakeClient(state, _OK))
+    await _once(ctx, {}, _FakeClient(state, _OK))
+
+    assert json.loads(str(ctx.kv.get("tenhalf:dealer_empty"))) == {"count": 1}
+    assert ctx.kv.get("tenhalf:dealer_round") is None
+    assert ctx.kv.get("tenhalf:dealer_players_seen") is None
+
+
+@pytest.mark.asyncio
+async def test_empty_round_retry_waits_full_idle_and_respects_quota(monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx = _FakeCtx()
+    now = time.time()
+    monkeypatch.setattr(tenhalf, "time", lambda: now)
+    ctx.kv.set("tenhalf:idle_since", now - 60)
+    cfg = {"tenhalf_enabled": True, "tenhalf_auto_dealer_enabled": True}
+    await _once(ctx, cfg, _FakeClient(_game(round_id=777, dealer={"isSelf": True}), _OK))
+    assert ctx.kv.get("tenhalf:idle_since") is None
+
+    idle = _FakeClient(_game(active=False, round_id=777), {"ok": True, "roundId": 778})
+    await _once(ctx, cfg, idle)
+    assert ctx.kv.get("tenhalf:idle_since") == now
+    now += 29
+    await _once(ctx, cfg, idle)
+    assert idle.posts == []
+    now += 1
+    _pause_drop_guard(ctx)
+    await _once(ctx, cfg, idle)
+    assert idle.posts == []
+    ctx.kv.set("dropguard:remaining", 1)
+    await _once(ctx, cfg, idle)
+    assert len(idle.posts) == 1 and ctx.kv.get("tenhalf:dealer_round") == "778"
+    assert ctx.kv.get("tenhalf:dealer_players_seen") == 0
+
+
+@pytest.mark.asyncio
+async def test_missing_settlement_after_players_clears_retry_count() -> None:
+    ctx = _FakeCtx()
+    ctx.kv.set("tenhalf:dealer_round", "777")
+    ctx.kv.set("tenhalf:dealer_players_seen", "2")
+    ctx.kv.set("tenhalf:dealer_empty", json.dumps({"count": 2}))
+    state = _game(active=False, round_id=778)
+
+    await _once(ctx, {}, _FakeClient(state, _OK))
+
+    assert json.loads(str(ctx.kv.get("tenhalf:dealer_empty"))) == {"count": 0}
+    assert ("WARNING", "庄家局 #777 未见结算") in ctx.log.records
+
+
+@pytest.mark.asyncio
+async def test_dealer_counts_players_visible_on_settlement_snapshot() -> None:
+    ctx = _FakeCtx()
+    ctx.kv.set("tenhalf:dealer_round", "777")
+    ctx.kv.set("tenhalf:dealer_empty", '{"count": 2}')
+    settled = _game(
+        phase="settled",
+        round_id=777,
+        dealer={"isSelf": True},
+        players=[{"displayName": "玩家"}],
+        last_result=_last_result(),
+    )
+
+    await _once(ctx, {}, _FakeClient(settled, _OK))
+
+    assert json.loads(str(ctx.kv.get("tenhalf:dealer_empty"))) == {"count": 0}
+    assert ctx.kv.get("tenhalf:dealer_round") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reported_results", [[], [{"displayName": "玩家"}]])
+async def test_dealer_player_observation_clears_empty_count_on_settlement(
+    reported_results: list[dict[str, str]],
+) -> None:
+    ctx = _FakeCtx()
+    ctx.kv.set("tenhalf:dealer_empty", json.dumps({"count": 2}))
+    dealer: dict[str, object] = {"isSelf": True}
+    if not reported_results:
+        flags: list[dict[str, object]] = [{"isSelf": True}, {"dealer": True}]
+        active = _game(round_id=777, dealer=dealer, players=[*flags, {"displayName": "甲"}, {"folded": True}])
+        await _once(ctx, {}, _FakeClient(active, _OK))
+        await _once(ctx, {}, _FakeClient(_game(round_id=777, dealer=dealer, players=flags), _OK))
+        assert ctx.kv.get("tenhalf:dealer_players_seen") == 2
+    else:
+        await _once(ctx, {}, _FakeClient(_game(round_id=777, dealer=dealer), _OK))
+        assert ctx.kv.get("tenhalf:dealer_players_seen") == 0
+    settled = _game(active=False, last_result=_last_result(rid=777))
+    settled["game"]["lastResult"]["settlement"]["results"] = reported_results
+
+    await _once(ctx, {}, _FakeClient(settled, _OK))
+
+    assert json.loads(str(ctx.kv.get("tenhalf:dealer_empty"))) == {"count": 0}
+    assert ctx.kv.get("tenhalf:stats") is not None
+
+
+@pytest.mark.asyncio
+async def test_auto_dealer_pauses_when_empty_round_retry_limit_reached() -> None:
+    ctx = _FakeCtx()
+    ctx.kv.set("tenhalf:idle_since", str(time.time() - 60))
+    ctx.kv.set("tenhalf:dealer_empty", json.dumps({"count": 2}))
+    cfg = {"tenhalf_enabled": True, "tenhalf_auto_dealer_enabled": True, "tenhalf_auto_dealer_max_retries": 2}
+    client = _FakeClient(_game(active=False), _OK)
+
+    await _once(ctx, cfg, client)
+    await _once(ctx, cfg, client)
+
+    assert client.posts == []
+    assert sum("连续空桌 2 次已达上限" in msg for _, msg in ctx.log.records) == 1
+
+
+@pytest.mark.asyncio
+async def test_zero_empty_round_retries_blocks_after_first_empty_table() -> None:
+    ctx = _FakeCtx()
+    ctx.kv.set("tenhalf:idle_since", str(time.time() - 60))
+    cfg = {"tenhalf_enabled": True, "tenhalf_auto_dealer_enabled": True, "tenhalf_auto_dealer_max_retries": 0}
+    client = _FakeClient(_game(active=False), {"ok": True, "roundId": 502})
+    await _once(ctx, cfg, client)
+    assert len(client.posts) == 1
+
+    client = _FakeClient(_game(active=False, round_id=502), _OK)
+    await _once(ctx, cfg, client)
+    ctx.kv.set("tenhalf:idle_since", str(time.time() - 60))
+    await _once(ctx, cfg, client)
+
+    assert json.loads(str(ctx.kv.get("tenhalf:dealer_empty"))) == {"count": 1}
+    assert client.posts == []
+
+
+@pytest.mark.asyncio
+async def test_player_settlement_does_not_change_dealer_empty_retry_state() -> None:
+    ctx = _FakeCtx()
+    ctx.kv.set("tenhalf:joined_round", "777")
+    ctx.kv.set("tenhalf:dealer_empty", json.dumps({"count": 1}))
+    settled = _game(active=False, last_result=_last_result(rid=777))
+
+    await _once(ctx, {}, _FakeClient(settled, _OK))
+
+    assert json.loads(str(ctx.kv.get("tenhalf:dealer_empty"))) == {"count": 1}
+    assert ctx.kv.get("tenhalf:dealer_players_seen") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gate", ["active", "canStart", "paused", "canCreate", "quota", "switch", "tenhalf"])
+async def test_auto_dealer_respects_gates(gate: str) -> None:
+    ctx = _FakeCtx()
+    ctx.kv.set("tenhalf:idle_since", str(time.time() - 300))
+    cfg = {"tenhalf_enabled": True, "tenhalf_auto_dealer_enabled": True}
+    state = _game(active=gate == "active")
+    state["game"]["canStart"] = gate != "canStart"
+    state["game"]["gameCreation"] = {"paused": gate == "paused", "canCreate": gate != "canCreate"}
+    if gate == "quota":
+        _pause_drop_guard(ctx)
+    elif gate == "switch":
+        del cfg["tenhalf_auto_dealer_enabled"]
+    elif gate == "tenhalf":
+        cfg["tenhalf_enabled"] = False
+    client = _FakeClient(state, _OK)
+
+    await _once(ctx, cfg, client)
+
+    assert client.posts == []
+    if gate == "active":
+        assert ctx.kv.get("tenhalf:idle_since") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("notify", [True, False])
+async def test_auto_dealer_backs_off_after_rejection(monkeypatch: pytest.MonkeyPatch, notify: bool) -> None:
+    ctx = _FakeCtx()
+    now = 1000.0
+    monkeypatch.setattr(tenhalf, "time", lambda: now, raising=False)
+    ctx.kv.set("tenhalf:idle_since", "970")
+    cfg = {"tenhalf_enabled": True, "tenhalf_auto_dealer_enabled": True, "tenhalf_notify": notify}
+    client = _FakeClient(_game(active=False), [_FAIL, {"result": {"ok": True, "roundId": 502}}])
+
+    await _once(ctx, cfg, client)
+    assert json.loads(str(ctx.kv.get("tenhalf:dealer_start_fail"))) == {"at": now, "msg": "银元不足"}
+    assert ctx.kv.get("tenhalf:dealer_round") is None
+    assert any(level == "WARNING" and "银元不足" in msg for level, msg in ctx.log.records)
+    assert [level for _, level in ctx.notifications] == (["warning"] if notify else [])
+    now += 59
+    await _once(ctx, cfg, client)
+    assert len(client.posts) == 1
+    now += 1
+    await _once(ctx, cfg, client)
+    assert len(client.posts) == 2 and ctx.kv.get("tenhalf:dealer_round") == "502"
+
+
 @pytest.mark.asyncio
 async def test_signup_ignores_whitelist_while_quota_available() -> None:
     """v1.27.0 核心：掉落配额未满时名单不参与判断，非名单庄家照样报名。"""
@@ -858,6 +1162,69 @@ async def test_no_whitelist_respects_drop_guard_pause() -> None:
 
 
 # ── 玩家抓牌阶段 ──
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["self_total", "dealer_total", "status", "player_flag"])
+async def test_dealer_draw_uses_own_hand_and_records_once(source: str) -> None:
+    ctx = _FakeCtx()
+    # 必须合计两份画像（包括旧画像中同名、无 name 的记录）才能达到 8 局。
+    entry = {"rounds": 4, "totals": [8.0] * 4}
+    ctx.kv.set("tenhalf:dealers", json.dumps({"自己": entry, "其他": entry}))
+    dealer = {"displayName": "自己", "accountId": 201, "isSelf": True, "cardCount": 2}
+    state = _game(phase="dealer_draw", actions=["hit", "stand", "fold"], round_id=502, dealer=dealer)
+    if source == "self_total":
+        state["game"]["self"] = {"total": 8, "cards": ["7♣", "A♣"]}
+        dealer["total"] = 3
+    elif source == "status":
+        dealer.update(isSelf=False, self=True, total="未知", status="8点")
+    elif source == "player_flag":
+        state["game"]["dealer"] = {"displayName": "自己"}
+        state["game"]["players"] = [{**dealer, "dealer": True, "total": 8}]
+    else:
+        dealer["total"] = 8
+    client = _FakeClient(state, _OK)
+    ctx.kv.set("tenhalf:dealer_round", "501")  # 开庄前快照可能只有上一局局号。
+    cfg = {"tenhalf_stand_threshold": 10}
+
+    await _once(ctx, cfg, client)
+    await _once(ctx, cfg, client)
+
+    assert [body["action"] for _, body in client.posts] == ["stand"]
+    assert ctx.kv.get("tenhalf:last_action") == "502:stand:8"
+    assert ctx.kv.get("tenhalf:dealer_round") == "502"
+    assert ctx.kv.get("tenhalf:dealer_cards") is None
+    assert ctx.notifications == []
+    [step] = _pop_decision_log(ctx, 502)
+    assert step[4] == pytest.approx(0.99)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("phase", "dealer", "actions", "expected"),
+    [
+        ("dealer_draw", {"isSelf": True, "total": 8}, ["hit", "stand"], ["stand"]),
+        ("dealer_draw", {"isSelf": True, "total": 5, "cardCount": 5}, ["hit", "stand"], ["stand"]),
+        ("dealer_draw", {"isSelf": True, "total": 5, "cardCount": 5}, ["hit"], []),
+        ("dealer_draw", {"isSelf": True, "status": "抓牌中"}, ["hit", "stand"], []),
+        ("dealer_draw", {"total": 8}, ["hit", "stand"], []),
+        ("dealer_draw", {"isSelf": True, "total": 8}, ["fold"], []),
+        ("player_draw", {"isSelf": True, "total": 8}, ["hit", "stand"], []),
+        ("signup", {"isSelf": True, "total": 0}, ["join"], []),
+    ],
+)
+async def test_dealer_draw_only_uses_portal_actions(
+    phase: str, dealer: dict[str, object], actions: list[str], expected: list[str]
+) -> None:
+    ctx = _FakeCtx()
+    _pause_drop_guard(ctx)  # 配额满不新开庄，但已坐庄仍把牌打完。
+    state = _game(phase=phase, dealer=dealer, actions=actions)
+    client = _FakeClient(state, _OK)
+
+    await _once(ctx, {"tenhalf_stand_threshold": 8}, client)
+
+    assert [body["action"] for _, body in client.posts] == expected
+    assert ctx.notifications == []
 
 
 def _draw_state(total: float, actions: list[str] | None = None) -> dict[str, object]:
@@ -1154,6 +1521,33 @@ async def test_settlement_push_includes_decision_trace() -> None:
 
 
 # ── 结算入账 ──
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("last_rid", [777, 778, 776])
+async def test_dealer_settlement_uses_dealer_delta_without_self_profile(last_rid: int) -> None:
+    ctx = _FakeCtx()
+    ai = _FakeAI()
+    ctx.ai = ai
+    ctx.kv.set("tenhalf:dealer_round", "0777")  # 数字局号相同，文本可不同。
+    _record_decision(ctx, 777, 8, ["8♣"], "stand", None, None)
+    last = _last_result(delta=198)
+    from_history = last_rid != 777
+    if from_history:
+        state = _game(round_id=779, last_result=_last_result(rid=last_rid, delta=0))
+        state["game"]["history"] = [last]
+    else:
+        state = _game(active=False, last_result=last)
+    client = _FakeClient(state, _OK)
+
+    await _once(ctx, {}, client)
+    await _once(ctx, {}, client)
+
+    stats = json.loads(str(ctx.kv.get("tenhalf:stats")))
+    assert stats["total"] == {"rounds": 1, "net": -198, "wins": 0, "losses": 1}
+    dealers = json.loads(str(ctx.kv.get("tenhalf:dealers") or "{}"))
+    assert sum(entry["rounds"] for entry in dealers.values()) == int(from_history)
+    assert len(ai.calls) == 1 and "玩家" in ai.calls[0][0] and "停牌" in ai.calls[0][0]
 
 
 @pytest.mark.asyncio

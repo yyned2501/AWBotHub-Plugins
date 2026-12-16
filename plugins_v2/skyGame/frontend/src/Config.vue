@@ -82,6 +82,10 @@ const DEFAULTS = {
   tenhalf_dealer_whitelist: '',
   tenhalf_dealer_always: false,
   tenhalf_dealer_keep: 100,
+  tenhalf_auto_dealer_enabled: false,
+  tenhalf_auto_dealer_amount: 100,
+  tenhalf_auto_dealer_idle: 30,
+  tenhalf_auto_dealer_max_retries: 3,
   // AI 评价（通用模块）
   ai_review_enabled: true,
   ai_review_games: ['tenhalf'],
@@ -526,7 +530,7 @@ async function renewNow() {
               <span>启用自动参与</span>
             </label>
             <span class="help" style="margin-top:-4px">
-              有桌开局时报名下注 → 抓牌阶段要牌/停牌 → 结算推送战绩。只玩玩家位不开庄。
+              有桌开局时报名下注 → 抓牌阶段要牌/停牌 → 结算记录战绩。自动开庄默认关闭。
               动作契约来自门户前端尚未实测，首次启用建议同时开启「全局设置 · 门户调试记录」核对
             </span>
             <div class="grid">
@@ -539,7 +543,7 @@ async function renewNow() {
                 <span class="lbl">十点半通知</span>
                 <label class="row switch">
                   <input v-model="cfg.tenhalf_notify" type="checkbox" />
-                  <span>仅异常告警（报名失败/轮询异常）</span>
+                  <span>仅异常告警（报名失败/开庄失败/轮询异常）</span>
                 </label>
               </div>
             </div>
@@ -577,6 +581,30 @@ async function renewNow() {
               庄家爆了赢 +0.99；认输只在首手（我方还没拿牌）可选且只输本金 ×1，
               五小概率大、停牌 EV ≤ -1 时才认输止损，否则照常在拿牌/停牌间择优
             </span>
+          </section>
+
+          <section class="card">
+            <div class="card-h">自动开庄</div>
+            <label class="row switch">
+              <input v-model="cfg.tenhalf_auto_dealer_enabled" type="checkbox" />
+              <span>无人开局时自动开庄</span>
+            </label>
+            <span class="help" style="margin-top:-4px">对局结束后若持续 N 秒没有人开新局，由本账号开庄（需备开庄金额 10 倍本金，庄家不领游戏掉落）；庄家位拿牌沿用正常 EV 策略，平局算庄家赢</span>
+            <div class="grid">
+              <label class="fld">
+                <span class="lbl">开庄金额（单人下注上限）</span>
+                <input v-model.number="cfg.tenhalf_auto_dealer_amount" class="inp" type="number" min="100" max="10000" step="100" />
+              </label>
+              <label class="fld">
+                <span class="lbl">空闲等待秒数：{{ cfg.tenhalf_auto_dealer_idle }}</span>
+                <input v-model.number="cfg.tenhalf_auto_dealer_idle" type="range" min="10" max="300" step="5" />
+              </label>
+              <label class="fld">
+                <span class="lbl">空桌最大重试次数</span>
+                <input v-model.number="cfg.tenhalf_auto_dealer_max_retries" class="inp" type="number" min="0" max="20" step="1" />
+                <span class="help">开庄后无人报名、牌桌被门户自动结束时，若掉落配额未满则再次开庄，最多连续 N 次；0 表示空桌后不再自动开庄。只要有一局有玩家参与，计数即清零。</span>
+              </label>
+            </div>
           </section>
 
           <section class="card">
