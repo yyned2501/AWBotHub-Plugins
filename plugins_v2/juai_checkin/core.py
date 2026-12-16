@@ -134,8 +134,17 @@ def _format_quota(quota: int | float, per_unit: float, display_type: str) -> str
     return f"{quota:,.0f} 额度"
 
 
+def _quota_unit_from_results(account_results: list[dict[str, Any]]) -> tuple[float, str]:
+    """从账号结果里取第一个可用的换算系数；都没有则 (0.0, "")。"""
+    for item in account_results:
+        per_unit = item.get("per_unit")
+        if isinstance(per_unit, (int, float)) and per_unit > 0:
+            return float(per_unit), str(item.get("display_type") or "")
+    return 0.0, ""
+
+
 async def _fetch_quota_unit(client: httpx.AsyncClient) -> tuple[float, str]:
-    """读 /api/status 的 quota_per_unit / quota_display_type（公开接口无需鉴权）。
+    """用带 session Cookie 的客户端读 /api/status 的 quota_per_unit / quota_display_type。
 
     失败返回 (0, "")，调用方退回原始额度值展示。
     """
@@ -542,7 +551,13 @@ async def _checkin_with_browser(ctx: Any, session: dict[str, str]) -> dict[str, 
     if status_data.get("success"):
         data = status_data.get("data") if isinstance(status_data.get("data"), dict) else {}
         if not data.get("enabled", True):
-            return {"ok": False, "already": False, "message": "站点当前未启用签到功能"}
+            return {
+                "ok": False,
+                "already": False,
+                "message": "站点当前未启用签到功能",
+                "per_unit": per_unit,
+                "display_type": display_type,
+            }
         stats = data.get("stats") if isinstance(data.get("stats"), dict) else {}
         if stats.get("checked_in_today"):
             total = stats.get("total_checkins")
@@ -569,6 +584,7 @@ async def _checkin_with_browser(ctx: Any, session: dict[str, str]) -> dict[str, 
         message = str(status_data.get("message") or "无法读取签到状态")
         item = {"ok": False, "already": False, "message": f"签到失败：{message}"}
 
+    item.update(per_unit=per_unit, display_type=display_type)
     if self_data.get("success"):
         balance = (self_data.get("data") or {}).get("quota")
         if isinstance(balance, (int, float)):
@@ -580,16 +596,21 @@ async def _checkin_with_browser(ctx: Any, session: dict[str, str]) -> dict[str, 
 async def _checkin_one(
     client: httpx.AsyncClient,
     user_id: str,
-    per_unit: float = 0.0,
-    display_type: str = "",
 ) -> dict[str, Any]:
     """单账号签到：查状态 → 未签到才 POST → 读剩余额度。客户端须已带 session Cookie。
 
     返回 {ok, already, message}，登录成功的账号另附 balance（剩余额度原始值）。
     """
     if not user_id:
-        return {"ok": False, "already": False, "message": "登录成功但未返回用户 ID，接口可能已变更"}
+        return {
+            "ok": False,
+            "already": False,
+            "message": "登录成功但未返回用户 ID，接口可能已变更",
+            "per_unit": 0.0,
+            "display_type": "",
+        }
     headers = {"New-Api-User": user_id}
+    per_unit, display_type = await _fetch_quota_unit(client)
 
     item: dict[str, Any]
     status_resp = await client.get("/api/user/checkin", headers=headers)
@@ -598,7 +619,13 @@ async def _checkin_one(
     if status_data.get("success"):
         checkin_data = status_data.get("data") or {}
         if not checkin_data.get("enabled", True):
-            return {"ok": False, "already": False, "message": "站点当前未启用签到功能"}
+            return {
+                "ok": False,
+                "already": False,
+                "message": "站点当前未启用签到功能",
+                "per_unit": per_unit,
+                "display_type": display_type,
+            }
         stats = checkin_data.get("stats") or {}
         if stats.get("checked_in_today"):
             total = stats.get("total_checkins")
@@ -622,6 +649,7 @@ async def _checkin_one(
             else:
                 item = {"ok": False, "already": False, "message": f"签到失败：{message}"}
 
+    item.update(per_unit=per_unit, display_type=display_type)
     # 登录成功的账号都统计剩余额度（含签到失败/已签到），追加到结果文案
     balance = await _fetch_balance(client, user_id)
     if isinstance(balance, (int, float)):
@@ -658,8 +686,6 @@ async def _run(
             result: dict[str, Any] = {"ok": False, "message": "请先添加至少一个 juai 签到账号"}
         else:
             ctx.log.info("开始%s签到，共 %s 个账号", source, len(accounts))
-            async with httpx.AsyncClient(base_url=BASE_URL, timeout=REQUEST_TIMEOUT) as client:
-                per_unit, display_type = await _fetch_quota_unit(client)
             account_results: list[dict[str, Any]] = []
             for index, account in enumerate(accounts, 1):
                 email = account["email"]
@@ -673,7 +699,7 @@ async def _run(
                             timeout=REQUEST_TIMEOUT,
                             headers={"Cookie": session["cookie"]},
                         ) as client:
-                            item = await _checkin_one(client, session["user_id"], per_unit, display_type)
+                            item = await _checkin_one(client, session["user_id"])
                     except httpx.HTTPError as exc:
                         ctx.log.warning("[签到][%s] REST 请求失败，改用浏览器同源接口：%r", masked, exc)
                         item = await _checkin_with_browser(ctx, session)
@@ -697,6 +723,7 @@ async def _run(
             message = f"{summary}\n{details}"
             balances = [item["balance"] for item in account_results if isinstance(item.get("balance"), (int, float))]
             if len(balances) >= 2:
+                per_unit, display_type = _quota_unit_from_results(account_results)
                 message += f"\n账号剩余额度合计：{_format_quota(sum(balances), per_unit, display_type)}"
             result = {
                 "ok": failed_count == 0,

@@ -6,10 +6,13 @@ from .core import teardown as _core_teardown
 __plugin__ = {
     "name": "JUAI 自动签到",
     "id": "juai_checkin",
-    "version": "2.0.3",
+    "version": "2.0.4",
     "author": "Yy",
     "description": "JUAI 自动签到（多账号）：每天分档重试，今日已成功自动跳过；登录 3 次重试，session 缓存 30 天。",
     "changelog": (
+        "v2.0.4 更新：\n"
+        "- 汇总行改用账号级额度换算系数，按平台单位（如美元）展示\n"
+        "- REST 签到用带登录态的客户端读取单位系数，取不到仍退回原始额度\n"
         "v2.0.3 更新：\n"
         "- 补充插件功能标签，插件市场与「我的插件」卡片可见；插件行为无变化\n"
         "v2.0.2 更新：\n"

@@ -109,4 +109,6 @@ async def test_browser_checkin_fallback_preserves_result_semantics() -> None:
         "already": True,
         "message": "今日已签到，累计签到 8 次 · 剩余 $2.00",
         "balance": 1_000_000,
+        "per_unit": 500_000.0,
+        "display_type": "USD",
     }
