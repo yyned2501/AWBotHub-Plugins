@@ -1,5 +1,5 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import Config from './__federation_expose_Config-BFkKRPOf.js';
+import Config from './__federation_expose_Config-BZ2a3aD3.js';
 
 true&&(function polyfill() {
   const relList = document.createElement("link").relList;
@@ -46,7 +46,7 @@ const {createApp,h} = await importShared('vue');
 const DEFAULTS = {
   // 全局设置
   bot: '',
-  hdsky_base_url: 'https://hdsky.supertimi.de:8443',
+  hdsky_base_url: 'https://app.supertimi.de',
   // Cookie 自动续期
   auth_auto_renew: true,
   auth_check_interval: 1800,

@@ -16,11 +16,13 @@ import asyncio
 import datetime
 import json
 import os
+import re
 import secrets
 import ssl
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -29,12 +31,30 @@ CookieProvider = Callable[[], Awaitable[str]]
 # 全局配置缺省值（老配置升级后可能没有 hdsky_* 键，代码兜底）
 # 平台跑在容器内，cookie 放数据卷挂载目录（宿主 appdata/awbotnest/data → 容器 /app/data）
 DEFAULT_COOKIE_FILE = "/app/data/hdsky_cookie.txt"
-DEFAULT_BASE_URL = "https://hdsky.supertimi.de:8443"
+DEFAULT_BASE_URL = "https://app.supertimi.de"
 # 门户调试记录文件（JSONL）：仅当配置开启 hdsky_debug 时写入
 DEFAULT_DEBUG_FILE = "/app/data/hdsky_debug.jsonl"
 
 # CSRF 最长缓存时间（秒）：门户 token 会过期，超时自动重取
 _CSRF_MAX_AGE = 1800
+
+
+def portal_host(base_url: str = "") -> str:
+    """从门户地址解析出 host（去协议、端口和路径），空或无效地址回退默认门户。"""
+    fallback = urlsplit(DEFAULT_BASE_URL).hostname or ""
+    address = base_url.strip() if isinstance(base_url, str) else ""
+    if address and not any(ch.isspace() for ch in address):
+        if not (address.startswith("//") or re.match(r"^[a-z][a-z0-9+.-]*://", address, re.IGNORECASE)):
+            address = f"//{address}"
+        try:
+            parts = urlsplit(address)
+            host = parts.hostname
+            _ = parts.port  # urlsplit 延迟到读取 port 时才校验端口
+        except ValueError:  # 无效主机或端口：使用默认门户
+            return fallback
+        if host and not parts.netloc.endswith(":") and (":" in host or re.fullmatch(r"[\w-]+(?:\.[\w-]+)*\.?", host)):
+            return host
+    return fallback
 
 
 def request_key() -> str:

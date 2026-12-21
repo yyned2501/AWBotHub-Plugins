@@ -191,7 +191,7 @@ const props = __props;
 const DEFAULTS = {
   // 全局设置
   bot: '',
-  hdsky_base_url: 'https://hdsky.supertimi.de:8443',
+  hdsky_base_url: 'https://app.supertimi.de',
   hdsky_debug: false,
   hdsky_debug_file: '/app/data/hdsky_debug.jsonl',
   // 掉落守卫
@@ -1560,6 +1560,6 @@ return (_ctx, _cache) => {
 }
 
 };
-const Config = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-46bfe3ea"]]);
+const Config = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-c65cf02a"]]);
 
 export { Config as default };

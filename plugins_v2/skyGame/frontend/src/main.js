@@ -6,7 +6,7 @@ import Config from './Config.vue'
 const DEFAULTS = {
   // 全局设置
   bot: '',
-  hdsky_base_url: 'https://hdsky.supertimi.de:8443',
+  hdsky_base_url: 'https://app.supertimi.de',
   // Cookie 自动续期
   auth_auto_renew: true,
   auth_check_interval: 1800,

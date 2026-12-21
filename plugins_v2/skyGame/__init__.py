@@ -1,5 +1,5 @@
 # =============================================================================
-# AWBotHub 插件：天空游戏 (skyGame) v1.31.3
+# AWBotHub 插件：天空游戏 (skyGame) v1.31.4
 #
 # 天空系列游戏的统一入口：Vue 配置界面左侧按游戏分组，各游戏逻辑拆到
 # games/ 子模块，互不干扰。当前收录：
@@ -33,13 +33,13 @@ from .games import hdsky_auth, kv_facade
 __plugin__ = {
     "name": "天空游戏",
     "id": "skyGame",
-    "version": "1.31.3",
+    "version": "1.31.4",
     "author": "Yy",
     "description": "天空系列游戏统一入口：炸金花/养马/十点半自动参与、幸运轮盘免费抽奖、刮刮乐掉落兜底。",
     "icon": "https://raw.githubusercontent.com/yyned2501/AWBotHub-Plugins/main/icons/skyGame.svg",
     "scope": "user",
     "plugin_api_version": 2,
-    "cookie_domains": ["hdsky.supertimi.de", "hdsky.me"],
+    "cookie_domains": ["*.supertimi.de", "hdsky.me"],
     "render_mode": "vue",
     "default_enabled": False,
     "requirements": ["httpx>=0.28"],
@@ -56,7 +56,7 @@ __plugin__ = {
         },
         "hdsky_base_url": {
             "type": "string",
-            "default": "https://hdsky.supertimi.de:8443",
+            "default": "https://app.supertimi.de",
             "label": "HDSky 门户地址",
             "section": "全局设置",
             "order": 4,

@@ -23,7 +23,7 @@ from typing import Any
 
 import httpx
 
-from .hdsky import DEFAULT_BASE_URL, DEFAULT_COOKIE_FILE, make_client, read_portal_session, resolve_proxy
+from .hdsky import DEFAULT_BASE_URL, DEFAULT_COOKIE_FILE, make_client, portal_host, read_portal_session, resolve_proxy
 
 # 不设默认值：门户登录用「UID + hdsky.me 站内信验证码」认身份，
 # 留空代表未配置，必须由使用者在插件配置里填自己的 UID。
@@ -37,7 +37,6 @@ PT_BASE = "https://hdsky.me"
 PT_SITE_DOMAIN = "hdsky.me"
 
 PORTAL_COOKIE_NAME = "hdsky_portal_session"
-PORTAL_DOMAIN = "hdsky.supertimi.de"
 
 # 伪装成浏览器访问 PT 站（Cloudflare 对默认 UA 敏感）
 _BROWSER_UA = (
@@ -75,10 +74,10 @@ def latest_message_ids(page_html: str) -> list[str]:
     return _MSG_LINK_RE.findall(page_html)
 
 
-def write_portal_cookie(path: str, value: str, max_age: float) -> None:
-    """写 Netscape 格式 cookie 文件（临时文件 + 原子替换，权限 0600）。"""
+def write_portal_cookie(path: str, value: str, max_age: float, *, domain: str) -> None:
+    """按门户域名写 Netscape 格式 cookie 文件（原子替换，权限 0600）。"""
     expiry = int(time.time() + max_age)
-    line = f"#HttpOnly_{PORTAL_DOMAIN}\tFALSE\t/\tTRUE\t{expiry}\t{PORTAL_COOKIE_NAME}\t{value}\n"
+    line = f"#HttpOnly_{domain}\tFALSE\t/\tTRUE\t{expiry}\t{PORTAL_COOKIE_NAME}\t{value}\n"
     tmp = f"{path}.tmp"
     with open(tmp, "w") as f:
         f.write(line)
@@ -229,7 +228,7 @@ class CookieRenewer:
             mm = _MAX_AGE_RE.search(set_cookie)
             if mm:
                 max_age = float(mm.group(1))
-            write_portal_cookie(cookie_file, m.group(1), max_age)
+            write_portal_cookie(cookie_file, m.group(1), max_age, domain=portal_host(base))
             self._ctx.log.info("门户 Cookie 续期成功（有效期 %.0f 小时）", max_age / 3600)
             await self._notify(f"续期成功：已自动登录门户，新会话有效期 {max_age / 3600:.0f} 小时")
 
@@ -295,12 +294,14 @@ class CookieRenewer:
 
 # ── 共享实例与看门狗 ─────────────────────────────────────────────
 
+
 async def cookie_provider(ctx: Any) -> str:
-    """读取平台同步的 HDSky Cookie；平台不可用时返回空字符串。"""
+    """按配置的门户地址读取平台同步的 HDSky Cookie；平台不可用时返回空字符串。"""
     cookies = getattr(ctx, "cookies", None)
     if cookies is None or not getattr(cookies, "available", False):
         return ""
-    return str(await cookies.header(PORTAL_DOMAIN, path="/") or "")
+    host = portal_host(ctx.config.get("hdsky_base_url"))
+    return str(await cookies.header(host, path="/") or "")
 
 
 _renewers: dict[int, CookieRenewer] = {}

@@ -13,10 +13,12 @@ from typing import Any
 import httpx
 import pytest
 
+from plugins_v2.skyGame.games import hdsky
 from plugins_v2.skyGame.games.hdsky import read_portal_session
 from plugins_v2.skyGame.games.hdsky_auth import (
     CookieRenewer,
     RenewError,
+    cookie_provider,
     extract_code,
     latest_message_ids,
     write_portal_cookie,
@@ -78,6 +80,28 @@ class FakeCtx:
 # ── 纯函数：正向 ─────────────────────────────────────────────
 
 
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "https://mirror.supertimi.de:8443",
+        "https://mirror.supertimi.de/",
+        "https://mirror.supertimi.de/portal",
+        "mirror.supertimi.de",
+        "mirror.supertimi.de:8443/portal/",
+    ],
+)
+def test_portal_host_parses_custom_address(base_url: str) -> None:
+    assert hdsky.portal_host(base_url) == "mirror.supertimi.de"
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    ["", None, "not a URL", "!!!", "://", "https:/", "https://[invalid", "https://mirror.supertimi.de:invalid"],
+)
+def test_portal_host_falls_back_for_invalid_address(base_url: str | None) -> None:
+    assert hdsky.portal_host(base_url) == "app.supertimi.de"
+
+
 def test_extract_code_from_message_page() -> None:
     html = '<td class="text">您好，本次登录验证码：<b>830964</b>，5 分钟内有效。</td>'
     assert extract_code(html) == "830964"
@@ -98,7 +122,8 @@ def test_latest_message_ids_ordered() -> None:
 @pytest.mark.skipif(__import__("os").name == "nt", reason="Windows does not expose chmod mode bits like POSIX")
 def test_write_portal_cookie_roundtrip(tmp_path: Any) -> None:
     path = tmp_path / "cookie.txt"
-    write_portal_cookie(str(path), "new-session-xyz", 43200)
+    write_portal_cookie(str(path), "new-session-xyz", 43200, domain="app.supertimi.de")
+    assert path.read_text().split("\t", 1)[0] == "#HttpOnly_app.supertimi.de"
     assert read_portal_session(str(path)) == "new-session-xyz"
     assert (path.stat().st_mode & 0o777) == 0o600
 
@@ -158,10 +183,24 @@ async def test_renew_without_platform_cookies_returns_false() -> None:
 # ── 两级续期：平台会话优先，过期则自动登录门户 ─────────────────
 
 
+async def test_cookie_provider_follows_portal_config() -> None:
+    ctx = FakeCtx({"hdsky_base_url": "https://mirror.supertimi.de:8443/portal/"})
+    ctx.cookies = FakeCookies(
+        {
+            "app.supertimi.de": "hdsky_portal_session=default",
+            "mirror.supertimi.de": "hdsky_portal_session=mirror",
+        }
+    )
+
+    assert await cookie_provider(ctx) == "hdsky_portal_session=mirror"
+    ctx.config["hdsky_base_url"] = ""
+    assert await cookie_provider(ctx) == "hdsky_portal_session=default"
+
+
 async def test_renew_reuses_platform_session(monkeypatch: pytest.MonkeyPatch) -> None:
     """平台 CookieCloud 给的门户会话探测有效 → 直接复用，不走验证码流程。"""
     ctx = FakeCtx({"auth_notify": True})
-    ctx.cookies = FakeCookies({"hdsky.supertimi.de": "hdsky_portal_session=platform"})
+    ctx.cookies = FakeCookies({"app.supertimi.de": "hdsky_portal_session=platform"})
     renewer = CookieRenewer(ctx)
     login_called = {"n": 0}
 
@@ -184,7 +223,7 @@ async def test_renew_reuses_platform_session(monkeypatch: pytest.MonkeyPatch) ->
 async def test_renew_falls_back_to_portal_login(monkeypatch: pytest.MonkeyPatch) -> None:
     """平台快照里的门户会话已失效（探测不通）→ 转 PT 站验证码自动登录，并带上代理。"""
     ctx = FakeCtx()
-    ctx.cookies = FakeCookies({"hdsky.supertimi.de": "hdsky_portal_session=stale"})
+    ctx.cookies = FakeCookies({"app.supertimi.de": "hdsky_portal_session=stale"})
     renewer = CookieRenewer(ctx)
     seen: dict[str, Any] = {}
 
@@ -211,7 +250,7 @@ async def test_login_portal_without_pt_cookie_raises(monkeypatch: pytest.MonkeyP
     renewer = CookieRenewer(ctx)
 
     with pytest.raises(RenewError, match="hdsky.me"):
-        await renewer._login_portal("https://hdsky.supertimi.de")
+        await renewer._login_portal("https://app.supertimi.de")
 
 
 async def test_login_portal_uses_resolved_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -249,7 +288,14 @@ async def test_login_portal_uses_resolved_proxy(monkeypatch: pytest.MonkeyPatch)
 async def test_login_portal_writes_renewed_cookie(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     """验证码流程走通：verify 的 Set-Cookie 落到配置的 cookie 文件，供客户端兜底读取。"""
     cookie_file = tmp_path / "hdsky_cookie.txt"
-    ctx = FakeCtx({"auth_notify": True, "hdsky_cookie_file": str(cookie_file), "hdsky_uid": "105577"})
+    ctx = FakeCtx(
+        {
+            "auth_notify": True,
+            "hdsky_cookie_file": str(cookie_file),
+            "hdsky_uid": "105577",
+            "hdsky_base_url": "https://mirror.supertimi.de:8443",
+        }
+    )
     ctx.cookies = FakeCookies({"hdsky.me": "c_secure_uid=aaa; c_secure_pass=bbb"})
     renewer = CookieRenewer(ctx)
     posts: list[tuple[str, dict[str, Any]]] = []
@@ -275,8 +321,9 @@ async def test_login_portal_writes_renewed_cookie(tmp_path: Any, monkeypatch: py
     monkeypatch.setattr(CookieRenewer, "_wait_for_code", fake_wait)
     monkeypatch.setattr(CookieRenewer, "_portal_post", fake_post)
 
-    await renewer._login_portal("https://hdsky.supertimi.de:8443")
+    await renewer._do_renew()
 
+    assert cookie_file.read_text().split("\t", 1)[0] == "#HttpOnly_mirror.supertimi.de"
     assert read_portal_session(str(cookie_file)) == "news"
     assert [url.rsplit("/", 1)[-1] for url, _ in posts] == ["start", "verify"]
     assert posts[0][1] == {"hdskyUid": "105577"}  # UID 必须按字符串发送
@@ -291,7 +338,7 @@ async def test_login_portal_requires_explicit_uid(tmp_path: Any) -> None:
     renewer = CookieRenewer(ctx)
 
     with pytest.raises(RenewError, match="未配置 HDSky UID"):
-        await renewer._login_portal("https://hdsky.supertimi.de:8443")
+        await renewer._login_portal("https://app.supertimi.de")
 
 
 async def test_login_portal_rejects_blank_uid(tmp_path: Any) -> None:
@@ -301,7 +348,7 @@ async def test_login_portal_rejects_blank_uid(tmp_path: Any) -> None:
     renewer = CookieRenewer(ctx)
 
     with pytest.raises(RenewError, match="未配置 HDSky UID"):
-        await renewer._login_portal("https://hdsky.supertimi.de:8443")
+        await renewer._login_portal("https://app.supertimi.de")
 
 
 # ── 门户网关瞬时故障重试（_portal_post）────────────────────────

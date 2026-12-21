@@ -17,7 +17,7 @@ const DEFAULT_AI_REVIEW_PROMPT =
 const DEFAULTS = {
   // 全局设置
   bot: '',
-  hdsky_base_url: 'https://hdsky.supertimi.de:8443',
+  hdsky_base_url: 'https://app.supertimi.de',
   hdsky_debug: false,
   hdsky_debug_file: '/app/data/hdsky_debug.jsonl',
   // 掉落守卫
