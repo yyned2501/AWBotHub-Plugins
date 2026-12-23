@@ -603,7 +603,7 @@ async function renewNow() {
               <label class="fld">
                 <span class="lbl">空桌最大重试次数</span>
                 <input v-model.number="cfg.tenhalf_auto_dealer_max_retries" class="inp" type="number" min="0" max="20" step="1" />
-                <span class="help">开庄后无人报名、牌桌被门户自动结束时，若掉落配额未满则再次开庄，最多连续 N 次；0 表示空桌后不再自动开庄。只要有一局有玩家参与，计数即清零。</span>
+                <span class="help">我方开庄后无人报名、牌桌被门户自动结束时，若掉落配额未满则再次开庄，最多连续 N 次；0 表示空桌后不再自动开庄。期间只要出现别人开的局，或有玩家参与的正常对局，计数即清零。</span>
               </label>
             </div>
             <label class="row switch">

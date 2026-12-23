@@ -1224,7 +1224,7 @@ return (_ctx, _cache) => {
                                   { number: true }
                                 ]
                               ]),
-                              _cache[177] || (_cache[177] = _createElementVNode("span", { class: "help" }, "开庄后无人报名、牌桌被门户自动结束时，若掉落配额未满则再次开庄，最多连续 N 次；0 表示空桌后不再自动开庄。只要有一局有玩家参与，计数即清零。", -1))
+                              _cache[177] || (_cache[177] = _createElementVNode("span", { class: "help" }, "我方开庄后无人报名、牌桌被门户自动结束时，若掉落配额未满则再次开庄，最多连续 N 次；0 表示空桌后不再自动开庄。期间只要出现别人开的局，或有玩家参与的正常对局，计数即清零。", -1))
                             ])
                           ]),
                           _createElementVNode("label", _hoisted_105, [
@@ -1560,6 +1560,6 @@ return (_ctx, _cache) => {
 }
 
 };
-const Config = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-c65cf02a"]]);
+const Config = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-e5a06af6"]]);
 
 export { Config as default };

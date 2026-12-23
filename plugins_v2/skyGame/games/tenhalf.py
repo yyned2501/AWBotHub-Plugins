@@ -95,6 +95,7 @@ _IDLE_SINCE_KEY = "tenhalf:idle_since"
 _DEALER_ROUND_KEY = "tenhalf:dealer_round"
 _LAST_DEALER_ROUND_KEY = "tenhalf:last_dealer_round"
 _DEALER_EMPTY_KEY = "tenhalf:dealer_empty"
+_LAST_OTHER_ROUND_KEY = "tenhalf:last_other_round"  # 只用于连续空桌计数，不参与结算去重
 _DEALER_PLAYERS_SEEN_KEY = "tenhalf:dealer_players_seen"
 _DEALER_EMPTY_LIMIT_LOG_KEY = "tenhalf:dealer_empty_limit_log"
 _DEALER_START_FAIL_KEY = "tenhalf:dealer_start_fail"
@@ -1028,7 +1029,11 @@ def _finish_dealer_round(ctx: object, rid: object, settlement: object) -> None:
         ctx.kv.set(_DEALER_EMPTY_KEY, json.dumps({"count": 0}))
         if settlement is None:
             ctx.log.warning("庄家局 #%s 未见结算", rid)
-    elif seen == 0 and (settlement is None or results == []):
+    elif (
+        seen == 0
+        and (settlement is None or results == [])
+        and _round_no(rid) > _round_no(ctx.kv.get(_LAST_OTHER_ROUND_KEY))
+    ):
         count = _dealer_empty_count(ctx) + 1
         ctx.kv.set(_DEALER_EMPTY_KEY, json.dumps({"count": count}))
         ctx.log.info("十点半 #%s 空桌结束（无人报名），连续空桌 %d 次", rid, count)
@@ -1404,6 +1409,34 @@ async def _once(ctx: object, cfg: dict, client: HdskyClient) -> None:
         elif tracked == rid_no and count > (_int_or(ctx.kv.get(_DEALER_PLAYERS_SEEN_KEY)) or 0):
             # 同一快照可能同时包含玩家和结算，必须先记录人数。
             ctx.kv.set(_DEALER_PLAYERS_SEEN_KEY, count)
+    # 只观察局号，不额外入账或记画像。先记录打断点，再结算我方局，迟到的旧空桌不会多计。
+    current_no = _round_no(rid)
+    last_dealer_no = _round_no(ctx.kv.get(_LAST_DEALER_ROUND_KEY))
+    own_rounds = {-1, last_dealer_no, _round_no(ctx.kv.get(_DEALER_ROUND_KEY))}
+    if own_dealer is not None:
+        own_rounds.add(current_no)
+    history = game.get("history")
+    settlements = history if isinstance(history, list) else []
+    other_rounds = set()
+    for entry in [*settlements, game.get("lastResult")]:
+        if not isinstance(entry, dict):
+            continue
+        settlement = entry.get("settlement")
+        me = settlement.get("self") if isinstance(settlement, dict) else None
+        round_no = _round_no(entry.get("roundId"))
+        if isinstance(me, dict) and me.get("role") == "dealer":
+            own_rounds.add(round_no)
+        else:
+            other_rounds.add(round_no)
+    if game.get("active") is True and (
+        (isinstance(dealer_p, dict) and dealer_p) or any(isinstance(p, dict) and p.get("dealer") for p in players)
+    ):
+        other_rounds.add(current_no)
+    latest_other_no = max(other_rounds - own_rounds, default=-1)
+    if latest_other_no > max(last_dealer_no, _round_no(ctx.kv.get(_LAST_OTHER_ROUND_KEY))):
+        ctx.kv.set(_LAST_OTHER_ROUND_KEY, str(latest_other_no))
+        if _dealer_empty_count(ctx):
+            ctx.kv.set(_DEALER_EMPTY_KEY, json.dumps({"count": 0}))
     await _handle_settlement(ctx, cfg, game)
     # lastResult 漏掉的结算用 history[] 回查（快速局 settled 窗口短于轮询间隔）
     await _catch_up_settlement(ctx, cfg, game)

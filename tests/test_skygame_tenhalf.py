@@ -1040,7 +1040,8 @@ async def test_zero_empty_round_retries_blocks_after_first_empty_table() -> None
 
 
 @pytest.mark.asyncio
-async def test_player_settlement_does_not_change_dealer_empty_retry_state() -> None:
+async def test_player_settlement_now_clears_dealer_empty_retry_state() -> None:
+    """新语义：玩家位结算也会打断我方连续空桌，不再保留旧计数。"""
     ctx = _FakeCtx()
     ctx.kv.set("tenhalf:joined_round", "777")
     ctx.kv.set("tenhalf:dealer_empty", json.dumps({"count": 1}))
@@ -1048,8 +1049,197 @@ async def test_player_settlement_does_not_change_dealer_empty_retry_state() -> N
 
     await _once(ctx, {}, _FakeClient(settled, _OK))
 
-    assert json.loads(str(ctx.kv.get("tenhalf:dealer_empty"))) == {"count": 1}
+    assert json.loads(str(ctx.kv.get("tenhalf:dealer_empty"))) == {"count": 0}
     assert ctx.kv.get("tenhalf:dealer_players_seen") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["lastResult", "history", "history_newest_first"])
+async def test_other_dealer_settlement_without_self_clears_empty_streak(source: str) -> None:
+    """未报名的他人庄家局同样打断连续空桌；历史补扫不额外入账或记画像。"""
+    ctx = _FakeCtx()
+    ctx.kv.set("tenhalf:dealer_empty", '{"count": 2}')
+    ctx.kv.set("tenhalf:last_dealer_round", "776")
+    state = _game(active=False, round_id=778)
+    if source == "lastResult":
+        state["game"]["lastResult"] = _last_result(delta=0)
+    else:
+        state["game"]["history"] = [_last_result(delta=0)]
+        if source == "history_newest_first":
+            state["game"]["history"].extend(_last_result(rid=rid, delta=0) for rid in range(776, 765, -1))
+
+    await _once(ctx, {}, _FakeClient(state, _OK))
+
+    assert json.loads(str(ctx.kv.get("tenhalf:dealer_empty"))) == {"count": 0}
+    assert ctx.kv.get("tenhalf:stats") is None
+    assert ctx.kv.get("tenhalf:joined_round") is None
+    if source != "lastResult":
+        assert ctx.kv.get("tenhalf:dealers") is None
+
+
+@pytest.mark.asyncio
+async def test_joined_history_settlement_clears_empty_streak() -> None:
+    """已报名局的 history 原有补扫链路也遵守新计数语义。"""
+    ctx = _FakeCtx()
+    ctx.kv.set("tenhalf:dealer_empty", '{"count": 2}')
+    ctx.kv.set("tenhalf:joined_round", "777")
+    state = _game(active=False, round_id=778)
+    state["game"]["history"] = [_last_result()]
+
+    await _once(ctx, {}, _FakeClient(state, _OK))
+
+    assert json.loads(str(ctx.kv.get("tenhalf:dealer_empty"))) == {"count": 0}
+    assert json.loads(str(ctx.kv.get("tenhalf:stats")))["total"]["rounds"] == 1
+
+
+@pytest.mark.asyncio
+async def test_consecutive_own_empty_rounds_reach_limit_and_pause() -> None:
+    """真实走过连续两局我方空桌后才暂停；重复快照不能清零或多计。"""
+    ctx = _FakeCtx()
+    cfg = {"tenhalf_enabled": True, "tenhalf_auto_dealer_enabled": True, "tenhalf_auto_dealer_max_retries": 2}
+    for rid in (777, 778):
+        await _once(ctx, cfg, _FakeClient(_game(round_id=rid, dealer={"isSelf": True}), _OK))
+        settled = _game(active=False, round_id=rid, last_result=_last_result(rid=rid, delta=0))
+        await _once(ctx, cfg, _FakeClient(settled, _OK))
+        await _once(ctx, cfg, _FakeClient(settled, _OK))
+    ctx.kv.set("tenhalf:idle_since", time.time() - 60)
+    client = _FakeClient(settled, _OK)
+
+    await _once(ctx, cfg, client)
+
+    assert json.loads(str(ctx.kv.get("tenhalf:dealer_empty"))) == {"count": 2}
+    assert client.posts == []
+    assert any("连续空桌 2 次已达上限" in msg for _, msg in ctx.log.records)
+
+
+@pytest.mark.asyncio
+async def test_other_active_dealer_resets_empty_streak_and_allows_restart() -> None:
+    """上限暂停后出现别人活跃局，清零并在下一段空闲等待后重新开庄。"""
+    ctx = _FakeCtx()
+    ctx.kv.set("tenhalf:dealer_empty", '{"count": 2}')
+    ctx.kv.set("tenhalf:dealer_round", "777")
+    ctx.kv.set("tenhalf:dealer_players_seen", 0)
+    cfg = {"tenhalf_enabled": True, "tenhalf_auto_dealer_enabled": True, "tenhalf_auto_dealer_max_retries": 2}
+    # 同一快照还带上一局我方空桌结算，必须先结算再按他人活跃局清零。
+    active = _game(round_id=778, dealer={"displayName": "别人"}, last_result=_last_result(rid=777, delta=0))
+    await _once(ctx, cfg, _FakeClient(active, _OK))
+    assert json.loads(str(ctx.kv.get("tenhalf:dealer_empty"))) == {"count": 0}
+    idle = _FakeClient(_game(active=False, round_id=778), {"ok": True, "roundId": 779})
+    await _once(ctx, cfg, idle)
+    assert idle.posts == []
+    ctx.kv.set("tenhalf:idle_since", time.time() - 60)
+
+    await _once(ctx, cfg, idle)
+
+    assert [path for path, _ in idle.posts] == ["/api/portal/tenhalf/start"]
+    assert ctx.kv.get("tenhalf:dealer_round") == "779"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["history_between", "lastResult_after"])
+async def test_other_settlement_interrupts_streak_in_round_order(source: str) -> None:
+    """补扫顺序不等于局号顺序：他人局在前则新空桌从 1 起，在后则最终为 0。"""
+    ctx = _FakeCtx()
+    ctx.kv.set("tenhalf:dealer_empty", '{"count": 2}')
+    ctx.kv.set("tenhalf:last_dealer_round", "775")
+    ctx.kv.set("tenhalf:dealer_round", "777")
+    ctx.kv.set("tenhalf:dealer_players_seen", 0)
+    state = _game(active=False, round_id=778)
+    if source == "history_between":
+        state["game"]["history"] = [_last_result(rid=777, delta=0), _last_result(rid=776, delta=0)]
+    else:
+        state["game"]["lastResult"] = _last_result(rid=778, delta=0)
+        state["game"]["history"] = [_last_result(rid=777, delta=0)]
+
+    await _once(ctx, {}, _FakeClient(state, _OK))
+    await _once(ctx, {}, _FakeClient(state, _OK))
+
+    assert json.loads(str(ctx.kv.get("tenhalf:dealer_empty"))) == {"count": 1 if source == "history_between" else 0}
+    assert ctx.kv.get("tenhalf:last_dealer_round") == "777"
+
+
+@pytest.mark.asyncio
+async def test_late_empty_settlement_cannot_revive_interrupted_streak() -> None:
+    """他人活跃局先出现时，晚到的旧空桌结算不能恢复连空计数。"""
+    ctx = _FakeCtx()
+    ctx.kv.set("tenhalf:dealer_empty", '{"count": 2}')
+    ctx.kv.set("tenhalf:dealer_round", "777")
+    ctx.kv.set("tenhalf:dealer_players_seen", 0)
+    active = _game(round_id=778, dealer={"displayName": "别人"})
+    await _once(ctx, {}, _FakeClient(active, _OK))
+    assert json.loads(str(ctx.kv.get("tenhalf:dealer_empty"))) == {"count": 0}
+
+    settled = _game(active=False, round_id=778, last_result=_last_result(rid=777, delta=0))
+    await _once(ctx, {}, _FakeClient(settled, _OK))
+
+    assert ctx.kv.get("tenhalf:last_dealer_round") == "777"
+    assert json.loads(str(ctx.kv.get("tenhalf:dealer_empty"))) == {"count": 0}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("identity", ["isSelf", "self", "player", "tracked", "settled"])
+async def test_known_own_active_round_preserves_empty_streak(identity: str) -> None:
+    """当前身份或已知我方局号任一命中，都不能误当别人开庄而清零。"""
+    ctx = _FakeCtx()
+    ctx.kv.set("tenhalf:dealer_empty", '{"count": 2}')
+    state = _game(round_id=777, dealer={"displayName": "自己"})
+    if identity in ("isSelf", "self"):
+        state["game"]["dealer"][identity] = True
+    elif identity == "player":
+        state["game"]["players"] = [{"isSelf": True, "dealer": True}]
+    else:
+        key = "tenhalf:dealer_round" if identity == "tracked" else "tenhalf:last_dealer_round"
+        ctx.kv.set(key, "777")
+    state["game"]["history"] = [_last_result(rid=777, delta=0)]
+
+    await _once(ctx, {}, _FakeClient(state, _OK))
+
+    assert json.loads(str(ctx.kv.get("tenhalf:dealer_empty"))) == {"count": 2}
+
+
+@pytest.mark.asyncio
+async def test_history_self_dealer_role_preserves_empty_streak_without_tracking() -> None:
+    """门户结算明确标记我方为庄家时，缺少我方局号记录也不能当成别人局。"""
+    ctx = _FakeCtx()
+    ctx.kv.set("tenhalf:dealer_empty", '{"count": 2}')
+    state = _game(active=False, round_id=778)
+    entry = _last_result(rid=777)
+    entry["settlement"]["self"] = {"role": "dealer"}
+    state["game"]["history"] = [entry]
+
+    await _once(ctx, {}, _FakeClient(state, _OK))
+
+    assert json.loads(str(ctx.kv.get("tenhalf:dealer_empty"))) == {"count": 2}
+
+
+@pytest.mark.asyncio
+async def test_old_other_history_does_not_clear_newer_own_empty_streak() -> None:
+    """旧他人局不属于最近连续空桌，重复出现在 history 不能每轮清零。"""
+    ctx = _FakeCtx()
+    ctx.kv.set("tenhalf:dealer_empty", '{"count": 2}')
+    ctx.kv.set("tenhalf:last_dealer_round", "777")
+    state = _game(active=False, last_result=_last_result(rid=776, delta=0))
+    state["game"]["history"] = [_last_result(rid=776, delta=0), _last_result(rid=777, delta=0)]
+
+    await _once(ctx, {}, _FakeClient(state, _OK))
+
+    assert json.loads(str(ctx.kv.get("tenhalf:dealer_empty"))) == {"count": 2}
+
+
+@pytest.mark.asyncio
+async def test_own_dealer_results_with_players_clear_empty_streak() -> None:
+    """回归：我方局结算有参局玩家时清零，且仍只入庄家战绩、不记自身画像。"""
+    ctx = _FakeCtx()
+    ctx.kv.set("tenhalf:dealer_empty", '{"count": 2}')
+    ctx.kv.set("tenhalf:dealer_round", "777")
+    last = _last_result()
+    last["settlement"]["results"] = [{"displayName": "玩家", "delta": 198}]
+
+    await _once(ctx, {}, _FakeClient(_game(active=False, last_result=last), _OK))
+
+    assert json.loads(str(ctx.kv.get("tenhalf:dealer_empty"))) == {"count": 0}
+    assert json.loads(str(ctx.kv.get("tenhalf:stats")))["total"]["net"] == -198
+    assert ctx.kv.get("tenhalf:dealers") is None
 
 
 @pytest.mark.asyncio
