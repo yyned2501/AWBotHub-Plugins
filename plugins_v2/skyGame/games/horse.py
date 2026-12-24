@@ -201,17 +201,33 @@ def daily_stats(ctx: object, day: str) -> dict:
         return {}
 
 
-def _record_daily_stats(ctx: object, *, settlement: str = "", **changes: int) -> None:
-    """成功动作/新发现结算累计到北京时间当天；记账失败不影响养护。"""
+def _beijing_day() -> str:
+    """当前北京时间日期（YYYY-MM-DD）。"""
+    return datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).date().isoformat()
+
+
+def _day_of_ms(ms: object) -> str:
+    """毫秒时间戳换算北京时间日期；缺失或非法返回空串。"""
+    try:
+        stamp = datetime.datetime.fromtimestamp(
+            int(ms) / 1000, datetime.timezone(datetime.timedelta(hours=8))
+        )
+        return stamp.date().isoformat()
+    except Exception:
+        return ""
+
+
+def _record_daily_stats(ctx: object, *, settlement: str = "", day: str = "", **changes: int) -> None:
+    """成功动作/新发现结算累计到指定北京时间日期（默认今天）；记账失败不影响养护。"""
     try:
         seen = json.loads(ctx.kv.get("horse:stats:settled") or "[]") if settlement else []
         if settlement and settlement in seen:
             return
-        day = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).date().isoformat()
-        stats = daily_stats(ctx, day)
+        target_day = day or _beijing_day()
+        stats = daily_stats(ctx, target_day)
         for key, value in changes.items():
             stats[key] = stats.get(key, 0) + value
-        ctx.kv.set(f"horse:stats:day:{day}", json.dumps(stats))
+        ctx.kv.set(f"horse:stats:day:{target_day}", json.dumps(stats))
         if settlement:
             ctx.kv.set("horse:stats:settled", json.dumps((seen + [settlement])[-512:]))
     except Exception as exc:
@@ -219,19 +235,28 @@ def _record_daily_stats(ctx: object, *, settlement: str = "", **changes: int) ->
 
 
 def _record_settlements(ctx: object, horse: dict) -> None:
-    """只累计本人已结算收益；取消局不计，玩家赛按局号、官方赛按日期去重。"""
+    """只累计本人已结算收益；取消局不计，结算按发生当天入账，玩家赛按局号、官方赛按日期去重。"""
     try:
         competitions = horse.get("competitions") or {}
         for entry in (competitions.get("match") or {}).get("history") or []:
             if entry.get("cancelled") or entry.get("selfDelta") is None or entry.get("roundId") is None:
                 continue
             if any(player.get("isSelf") for player in entry.get("ranking") or []):
-                _record_daily_stats(ctx, settlement=f"match:{entry['roundId']}", race_net=int(entry["selfDelta"]))
-        yesterday = (competitions.get("official") or {}).get("yesterday") or {}
-        winners = [winner for winner in yesterday.get("winners") or [] if winner.get("isSelf")]
-        if yesterday.get("date") and winners:
+                # 历史里的陈年结算按原结算日入账，不能算进今天
+                day = _day_of_ms(entry.get("settledAtMs")) or _beijing_day()
+                _record_daily_stats(
+                    ctx, settlement=f"match:{entry['roundId']}", day=day, race_net=int(entry["selfDelta"])
+                )
+        official = competitions.get("official") or {}
+        # 当日结果可能直接挂在 official，隔日结果在 official.yesterday，两处都收且按日期去重
+        for block in (official, official.get("yesterday") or {}):
+            date = block.get("date") or ""
+            winners = [winner for winner in block.get("winners") or [] if winner.get("isSelf")]
+            if not date or not winners:
+                continue
             reward = sum(int(winner.get("rewardAmount", 0) or 0) for winner in winners)
-            _record_daily_stats(ctx, settlement=f"official:{yesterday['date']}", official_net=reward)
+            # 官方赛结果通常隔日才在 yesterday 出现，按发现当天入账（否则那天的汇总早已发完，这笔钱永远看不到）
+            _record_daily_stats(ctx, settlement=f"official:{date}", official_net=reward)
     except Exception as exc:
         ctx.log.debug("养马结算统计失败: %r", exc)
 

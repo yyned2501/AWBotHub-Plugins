@@ -182,6 +182,28 @@ async def test_stats_write_failure_does_not_interrupt_care(monkeypatch: pytest.M
     assert any(level == "DEBUG" and "统计写入失败" in msg for level, msg in ctx.log.records)
 
 
+async def test_settlement_attributed_to_settled_day() -> None:
+    """history 里的陈年结算按原结算日入账，不能算进今天。"""
+    ctx = _FakeCtx()
+    tz = datetime.timezone(datetime.timedelta(hours=8))
+    now = datetime.datetime.now(tz)
+    old = now - datetime.timedelta(days=3)
+    state = _horse_state(can_walk=False)
+    state["horse"]["competitions"] = {
+        "match": {
+            "history": [
+                {"roundId": 11, "selfDelta": 100, "settledAtMs": int(now.timestamp() * 1000),
+                 "ranking": [{"isSelf": True}]},
+                {"roundId": 12, "selfDelta": -100, "settledAtMs": int(old.timestamp() * 1000),
+                 "ranking": [{"isSelf": True}]},
+            ]
+        }
+    }
+    await horse._care_once(ctx, {}, _FakeClient(state, {}))
+    assert _stats_today(ctx) == {"race_net": 100}
+    assert horse.daily_stats(ctx, old.date().isoformat()) == {"race_net": -100}
+
+
 async def test_stats_use_beijing_day_and_missing_feed_cost(monkeypatch: pytest.MonkeyPatch) -> None:
     ctx = _FakeCtx()
     real_datetime = datetime.datetime
