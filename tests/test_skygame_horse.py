@@ -222,14 +222,11 @@ async def test_walk_success_logs_once_and_clears_state() -> None:
     assert any(level == "INFO" and "遛马成功（今日 4/4）" in msg for level, msg in ctx.log.records)
     assert ctx.kv.get("horse:walk_consecutive_failures") == _fail_state(0, _today())
     assert "horse:walk_cooldown_until" not in ctx.kv
-    assert ctx.tables
-    headers, rows, kwargs = ctx.tables[0]
-    assert headers == ["项目", "内容"]
-    assert ["随机事件", "心情高涨，遛马时拣到了一点银元马粪。"] in rows
-    assert ["奖励", "+197 银元"] in rows
-    assert ["今日遛马", "4/4"] in rows
-    assert kwargs.get("caption") == "🐴 遛马成功"
-    assert ctx.notifications[0][1] == "success"
+    assert ctx.tables == [] and ctx.notifications == []
+    day = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).date().isoformat()
+    stats = json.loads(ctx.kv.get(f"horse:stats:day:{day}"))
+    assert stats["walks"] == 1 and stats["walk_net"] == 197
+    assert any("经验 +30" in msg and "奖励 197" in msg and "惩罚 0" in msg for _, msg in ctx.log.records)
 
 
 @pytest.mark.asyncio
@@ -397,7 +394,7 @@ async def test_match_race_no_join_when_divine_feed_fails() -> None:
 
 @pytest.mark.asyncio
 async def test_match_race_feeds_divine_then_joins_low_stamina() -> None:
-    # 正向：体力 11 很低，一个仙草(+50)能达标 → 喂仙草并同轮参赛；推送表格含结构化字段
+    # 正向：体力 11 很低，一个仙草(+50)能达标 → 喂仙草并同轮参赛；静默记账与体力变化日志
     ctx = _FakeCtx()
     feed_ok = {
         "ok": True,
@@ -428,13 +425,11 @@ async def test_match_race_feeds_divine_then_joins_low_stamina() -> None:
     assert len(client.posts) == 2
     assert client.posts[0][1]["action"] == "feed" and client.posts[0][1]["feedType"] == "divine"
     assert client.posts[1][0] == "/api/portal/horse/race/action"
-    assert ctx.tables
-    headers, rows, kwargs = ctx.tables[0]
-    assert headers == ["项目", "内容"]
-    assert ["草料", "仙草"] in rows
-    assert ["体力", "11 → 61/100"] in rows  # 喂前 → 喂后，避免误读为高体力喂的
-    assert ["今日仙草", "3/3"] in rows
-    assert kwargs.get("caption") == "🐴 仙草喂养成功"
+    assert ctx.tables == [] and ctx.notifications == []
+    day = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).date().isoformat()
+    stats = json.loads(ctx.kv.get(f"horse:stats:day:{day}"))
+    assert stats["feeds"] == 1 and stats["feed_cost"] == 1000 and stats["races"] == 1
+    assert any("仙草" in msg and "1000" in msg and "11 → 61" in msg for _, msg in ctx.log.records)
 
 
 @pytest.mark.asyncio

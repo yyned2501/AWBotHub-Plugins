@@ -1,5 +1,5 @@
 # =============================================================================
-# AWBotHub 插件：天空游戏 (skyGame) v1.31.6
+# AWBotHub 插件：天空游戏 (skyGame) v1.31.7
 #
 # 天空系列游戏的统一入口：Vue 配置界面左侧按游戏分组，各游戏逻辑拆到
 # games/ 子模块，互不干扰。当前收录：
@@ -20,7 +20,7 @@
 #   games/drop_guard.py  掉落守卫（/info 剩余掉落为 0 时自动暂停各游戏新加入；
 #                        remaining()/refresh() 是全插件唯一的掉落配额入口）
 #   games/lucky.py       幸运轮盘免费抽奖（每日到点抽掉当日免费次数）
-#   games/daily_report.py 每日战况唯一拼装/推送入口（轮盘 + 十点半 + 刮奖）
+#   games/daily_report.py 每日战况唯一拼装/推送入口（轮盘 + 十点半 + 刮奖 + 养马）
 #   games/scratch.py     刮刮乐兜底（门户 /api/portal/scratch，掉落没领完时补刮）
 # =============================================================================
 
@@ -34,7 +34,7 @@ from .games import hdsky_auth, kv_facade
 __plugin__ = {
     "name": "天空游戏",
     "id": "skyGame",
-    "version": "1.31.6",
+    "version": "1.31.7",
     "author": "Yy",
     "description": "天空系列游戏统一入口：炸金花/养马/十点半自动参与、幸运轮盘免费抽奖、刮刮乐掉落兜底。",
     "icon": "https://raw.githubusercontent.com/yyned2501/AWBotHub-Plugins/main/icons/skyGame.svg",
@@ -233,7 +233,8 @@ __plugin__ = {
         "horse_notify": {
             "type": "boolean",
             "default": True,
-            "label": "养马通知",
+            "label": "养马异常通知",
+            "help": "养马异常才推送；常规养护动作并入每日战况汇总",
             "section": "养马",
             "order": 19,
         },
@@ -721,6 +722,7 @@ __plugin__ = {
         },
     },
     "changelog": (
+        "v1.31.7 养马常规养护成功静默，异常仍通知；每日战况新增养马动作与收支，比赛结算去重入账。\n"
         "v1.31.6 掉落守卫仅错误告警并按类节流一小时；轮盘抽奖后合并十点半与刮奖每日战况，取消刮奖独立日报。\n"
         "v1.31.5 十点半只累计连续的我方空桌；发现别人开庄或我方庄家局有玩家参与时清零并恢复自动开庄。\n"
         "v1.31.3 十点半庄家结算日志显示门户返回的胜负文案，补录开庄、要牌、停牌、结算与冷却的实测契约。\n"

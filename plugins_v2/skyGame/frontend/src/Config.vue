@@ -287,11 +287,12 @@ async function renewNow() {
                 <span class="help">节奏拟人，不用太频繁</span>
               </div>
               <div class="fld">
-                <span class="lbl">养马通知</span>
+                <span class="lbl">养马异常通知</span>
                 <label class="row switch">
                   <input v-model="cfg.horse_notify" type="checkbox" />
-                  <span>操作结果推送</span>
+                  <span>仅异常推送</span>
                 </label>
+                <span class="help">养马异常才推送；常规养护动作并入每日战况汇总</span>
               </div>
               <div class="fld">
                 <span class="lbl">掉落控制</span>

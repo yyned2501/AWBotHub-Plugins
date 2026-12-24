@@ -142,6 +142,21 @@ async def test_draw_sends_one_daily_report_with_all_games(tmp_path: Path) -> Non
     )
     scratch.record_card(ctx, {}, {"card_id": 1, "cells": 2, "cost": 200, "payout": 250, "net": 40})
     scratch.record_card(ctx, {}, {"card_id": 2, "cells": 1, "cost": 100, "payout": 0, "net": -100})
+    ctx.kv.set(
+        f"horse:stats:day:{day}",
+        json.dumps(
+            {
+                "races": 1,
+                "official": 1,
+                "feeds": 5,
+                "walks": 3,
+                "feed_cost": 300,
+                "walk_net": 20,
+                "race_net": -50,
+                "official_net": 100,
+            }
+        ),
+    )
     response = _spin_ok(3)
     response["result"]["summary"].append({"label": "小奖品", "count": 2})
     client = _FakeClient({"lucky": {"freeSpins": 3}}, response)
@@ -157,7 +172,10 @@ async def test_draw_sends_one_daily_report_with_all_games(tmp_path: Path) -> Non
     assert "刮奖" in text and "2 张" in text
     assert "派奖 250 / 成本 300 → 净 -60" in text
     assert "回本 1 张 · 亏损 1 张" in text
-    assert text.endswith("合计净 +650 银元")
+    assert "🐴 养马" in text
+    assert "参赛 2 场（玩家赛 1 / 官方赛 1）· 喂食 5 次 · 遛马 3 次" in text
+    assert "净 -230 银元" in text
+    assert text.endswith("合计净 +420 银元")
 
 
 @pytest.mark.parametrize("daily", [None, {"date": "2000-01-01", "net": 99999}])
@@ -172,6 +190,7 @@ async def test_daily_report_treats_missing_or_old_day_as_zero(tmp_path: Path, da
     text = ctx.notifications[0][0]
     assert "0局 0胜/0负 +0" in text
     assert "当日无卡片结算" in text
+    assert "🐴 养马" in text and "今日无养马动作" in text
     assert text.endswith("合计净 +810 银元")
 
 

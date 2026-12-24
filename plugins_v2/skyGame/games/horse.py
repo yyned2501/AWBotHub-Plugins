@@ -19,7 +19,7 @@
 #       体力 < 阈值 → 额度内优先喂配置草料，冷却/额度用尽才喂仙草
 #       可遛 且未达上限 → 遛马（赚银元+经验）
 #       官方赛可报名 →（可选）免费报名
-#   - 喂食/遛马通知用结构化表格（notify_table），不把服务端长文案原样推送
+#   - 常规成功仅日志/每日记账；喂食/遛马异常用结构化表格（notify_table）推送
 #   - 遛马连续失败熔断按「天」自动重置（kv 带日期），避免历史失败永久禁用遛马
 
 from __future__ import annotations
@@ -188,6 +188,54 @@ def _remain_ms(payload: dict) -> int:
     return total_min * 60 * 1000
 
 
+def daily_stats(ctx: object, day: str) -> dict:
+    """读取指定北京时间日期的养马统计；缺失或损坏时返回空字典。"""
+    try:
+        raw = ctx.kv.get(f"horse:stats:day:{day}")
+        stats = json.loads(raw) if raw else {}
+        if not isinstance(stats, dict):
+            raise ValueError("养马统计不是字典")
+        return {key: int(value or 0) for key, value in stats.items()}
+    except Exception as exc:
+        ctx.log.debug("养马每日统计读取失败: %r", exc)
+        return {}
+
+
+def _record_daily_stats(ctx: object, *, settlement: str = "", **changes: int) -> None:
+    """成功动作/新发现结算累计到北京时间当天；记账失败不影响养护。"""
+    try:
+        seen = json.loads(ctx.kv.get("horse:stats:settled") or "[]") if settlement else []
+        if settlement and settlement in seen:
+            return
+        day = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).date().isoformat()
+        stats = daily_stats(ctx, day)
+        for key, value in changes.items():
+            stats[key] = stats.get(key, 0) + value
+        ctx.kv.set(f"horse:stats:day:{day}", json.dumps(stats))
+        if settlement:
+            ctx.kv.set("horse:stats:settled", json.dumps((seen + [settlement])[-512:]))
+    except Exception as exc:
+        ctx.log.debug("养马每日统计写入失败: %r", exc)
+
+
+def _record_settlements(ctx: object, horse: dict) -> None:
+    """只累计本人已结算收益；取消局不计，玩家赛按局号、官方赛按日期去重。"""
+    try:
+        competitions = horse.get("competitions") or {}
+        for entry in (competitions.get("match") or {}).get("history") or []:
+            if entry.get("cancelled") or entry.get("selfDelta") is None or entry.get("roundId") is None:
+                continue
+            if any(player.get("isSelf") for player in entry.get("ranking") or []):
+                _record_daily_stats(ctx, settlement=f"match:{entry['roundId']}", race_net=int(entry["selfDelta"]))
+        yesterday = (competitions.get("official") or {}).get("yesterday") or {}
+        winners = [winner for winner in yesterday.get("winners") or [] if winner.get("isSelf")]
+        if yesterday.get("date") and winners:
+            reward = sum(int(winner.get("rewardAmount", 0) or 0) for winner in winners)
+            _record_daily_stats(ctx, settlement=f"official:{yesterday['date']}", official_net=reward)
+    except Exception as exc:
+        ctx.log.debug("养马结算统计失败: %r", exc)
+
+
 async def _notify_result(
     ctx: object,
     cfg: dict,
@@ -197,32 +245,60 @@ async def _notify_result(
     walk_max: int | None = None,
     stamina_before: int | None = None,
 ) -> None:
-    """喂食/遛马走结构化表格；其它动作仍用服务端短消息。冷却静默。"""
+    """成功只记日志和每日统计；异常按开关推送，冷却静默，AI 评价独立控制。"""
     result = payload.get("result", {}) or {}
     if _is_cooldown(payload):
         ctx.log.debug("养护动作冷却中: %s", result.get("message", ""))
         return
-    if not cfg.get("horse_notify", True):
-        return
     ok = bool(result.get("ok", payload.get("ok", False)))
-    if result.get("feedType") or result.get("feedLabel") or fallback.startswith("喂"):
-        headers, rows, caption = _format_feed_table(payload, fallback, stamina_before)
-        await ctx.notify_table(headers, rows, caption=caption, level="success" if ok else "warning", category="养马")
-        return
-    if fallback.startswith("遛马") or result.get("eventKind") is not None or result.get("bonusAmount") is not None:
-        headers, rows, caption = _format_walk_table(payload, fallback, walk_today, walk_max)
-        await ctx.notify_table(headers, rows, caption=caption, level="success" if ok else "warning", category="养马")
-        # AI 评价（v1.23.16）：遛马有随机事件/奖惩才有心路历程可讲，失败不评
-        if ok:
+    is_feed = bool(result.get("feedType") or result.get("feedLabel") or fallback.startswith("喂"))
+    is_walk = (
+        fallback.startswith("遛马") or result.get("eventKind") is not None or result.get("bonusAmount") is not None
+    )
+    if ok:
+        if is_feed:
+            label = result.get("feedLabel") or _feed_label(str(result.get("feedType") or ""))
+            amount = int(result.get("amount", 0) or 0)
+            stamina_after = (result.get("profile") or {}).get("stamina", "未知")
+            ctx.log.info("喂食成功：%s，花费 %d 银元，体力 %s → %s", label, amount, stamina_before, stamina_after)
+            _record_daily_stats(ctx, feeds=1, feed_cost=amount)
+        elif is_walk:
             bonus = int(result.get("bonusAmount", 0) or 0)
             penalty = int(result.get("penaltyAmount", 0) or 0)
-            note = str(result.get("eventNote") or result.get("message") or caption).strip()
+            ctx.log.info(
+                "遛马成功（今日 %s/%s）：经验 +%s，奖励 %d / 惩罚 %d 银元",
+                walk_today,
+                walk_max,
+                result.get("expGain", 0),
+                bonus,
+                penalty,
+            )
+            _record_daily_stats(ctx, walks=1, walk_net=bonus - penalty)
+            note = str(result.get("eventNote") or result.get("message") or "遛马成功").strip()
             await ai_review.review(ctx, cfg, "horse", bonus - penalty, note, actions="遛马")
+        else:
+            ctx.log.info("%s成功：%s", fallback.removesuffix("失败"), result.get("message") or "操作完成")
+            if fallback.startswith("玩家赛"):
+                _record_daily_stats(ctx, races=1)
+            elif fallback.startswith("官方赛"):
+                _record_daily_stats(ctx, official=1)
+        if not (result.get("warning") or payload.get("warning")):
+            return
+    if not cfg.get("horse_notify", True):
         return
-    msg = result.get("message") or fallback
-    if ok:
-        await ctx.notify(f"🐴 {msg}", category="养马")
+    warning = result.get("warning") or payload.get("warning")
+    if is_feed:
+        headers, rows, caption = _format_feed_table(payload, fallback, stamina_before)
+        await ctx.notify_table(
+            headers, rows, caption=f"🐴 {warning}" if warning else caption, level="warning", category="养马"
+        )
+    elif is_walk:
+        headers, rows, caption = _format_walk_table(payload, fallback, walk_today, walk_max)
+        await ctx.notify_table(
+            headers, rows, caption=f"🐴 {warning}" if warning else caption, level="warning", category="养马"
+        )
     else:
+        msg = warning or result.get("message") or fallback
         await ctx.notify(f"🐴 {msg}", level="warning", category="养马")
 
 
@@ -318,7 +394,7 @@ async def _do_feed(
     cd_key = _DIVINE_CD_KEY if feed_type == "divine" else _FEED_CD_KEY
     now_ms = int(datetime.datetime.now().timestamp() * 1000)
     r = await _horse_action(client, "feed", feedType=feed_type)
-    ctx.log.info("喂食 %s（%s）", feed_type, reason)
+    ctx.log.debug("喂食 %s（%s）", feed_type, reason)
     _feed_cooldown_handle(ctx, r, cd_key, now_ms)
     await _notify_result(ctx, cfg, r, f"喂{_feed_label(feed_type)}失败", stamina_before=stamina_before)
     return r
@@ -337,6 +413,7 @@ async def _care_once(ctx: object, cfg: dict, client: HdskyClient) -> None:
         client.reset_csrf()
         return
     horse = data.get("horse") or {}
+    _record_settlements(ctx, horse)
     profile = horse.get("profile")
     if not profile:
         # 账号还没有马：只提示一次，领养需用户到门户手动选名
@@ -393,7 +470,7 @@ async def _care_once(ctx: object, cfg: dict, client: HdskyClient) -> None:
     # 玩家赛：体力足够 → 直接加入
     if match_joinable and stamina >= min_stamina:
         r = await client.post("/api/portal/horse/race/action", {"action": "join", "requestKey": request_key()})
-        ctx.log.info(
+        ctx.log.debug(
             "加入玩家养马赛 #%s（报名额 %s 银元，体力 %d）", match.get("roundId"), match.get("amount"), stamina
         )
         await _notify_result(ctx, cfg, r, "玩家赛加入失败")
@@ -428,7 +505,7 @@ async def _care_once(ctx: object, cfg: dict, client: HdskyClient) -> None:
         if not feed_result.get("ok", r.get("ok", False)):
             return
         r = await client.post("/api/portal/horse/race/action", {"action": "join", "requestKey": request_key()})
-        ctx.log.info(
+        ctx.log.debug(
             "仙草补体力后加入玩家养马赛 #%s（体力 %d → %d）",
             match.get("roundId"),
             stamina,
@@ -488,7 +565,7 @@ async def _care_once(ctx: object, cfg: dict, client: HdskyClient) -> None:
         elif result.get("ok", r.get("ok", False)):
             ctx.kv.set(walk_fail_key, json.dumps({"count": 0, "date": today}))
             ctx.kv.delete(cooldown_until_key)
-            ctx.log.info("遛马成功（今日 %d/%d）", walk_count + 1, walk_max)
+            # 成功摘要与收支统一由 _notify_result 记录。
         else:
             ctx.kv.set(walk_fail_key, json.dumps({"count": walk_fail_count + 1, "date": today}))
             ctx.log.warning("遛马失败: %s", result.get("message") or result.get("code") or "未知")
@@ -508,7 +585,7 @@ async def _care_once(ctx: object, cfg: dict, client: HdskyClient) -> None:
         ctx.log.debug("掉落配额已满，跳过官方赛马报名")
     elif cfg.get("horse_auto_official_race", False) and official.get("signupOpen") and eligibility.get("canRace"):
         r = await client.post("/api/portal/horse/race/action", {"action": "official_join", "requestKey": request_key()})
-        ctx.log.info("报名官方赛马")
+        ctx.log.debug("报名官方赛马")
         if r.get("ok", False):
             ctx.kv.set("horse:race_last_signup_date", today)
         await _notify_result(ctx, cfg, r, "官方赛报名失败")
