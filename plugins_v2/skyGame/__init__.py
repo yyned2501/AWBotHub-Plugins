@@ -1,5 +1,5 @@
 # =============================================================================
-# AWBotHub 插件：天空游戏 (skyGame) v1.31.5
+# AWBotHub 插件：天空游戏 (skyGame) v1.31.6
 #
 # 天空系列游戏的统一入口：Vue 配置界面左侧按游戏分组，各游戏逻辑拆到
 # games/ 子模块，互不干扰。当前收录：
@@ -20,6 +20,7 @@
 #   games/drop_guard.py  掉落守卫（/info 剩余掉落为 0 时自动暂停各游戏新加入；
 #                        remaining()/refresh() 是全插件唯一的掉落配额入口）
 #   games/lucky.py       幸运轮盘免费抽奖（每日到点抽掉当日免费次数）
+#   games/daily_report.py 每日战况唯一拼装/推送入口（轮盘 + 十点半 + 刮奖）
 #   games/scratch.py     刮刮乐兜底（门户 /api/portal/scratch，掉落没领完时补刮）
 # =============================================================================
 
@@ -33,7 +34,7 @@ from .games import hdsky_auth, kv_facade
 __plugin__ = {
     "name": "天空游戏",
     "id": "skyGame",
-    "version": "1.31.5",
+    "version": "1.31.6",
     "author": "Yy",
     "description": "天空系列游戏统一入口：炸金花/养马/十点半自动参与、幸运轮盘免费抽奖、刮刮乐掉落兜底。",
     "icon": "https://raw.githubusercontent.com/yyned2501/AWBotHub-Plugins/main/icons/skyGame.svg",
@@ -703,32 +704,8 @@ __plugin__ = {
             "default": True,
             "label": "收益统计",
             "section": "刮奖",
-            "help": "逐张记录派奖/成本/净额（净额按门户给的、已扣结算手续费），并每日推送收支日报",
+            "help": "逐张记录派奖/成本/净额（净额按门户给的、已扣结算手续费），每日随幸运轮盘抽奖一起推送战况汇总",
             "order": 74,
-        },
-        "scratch_stats_report_hour": {
-            "type": "number",
-            "default": 23,
-            "label": "日报时间(时)",
-            "section": "刮奖",
-            "min": 0,
-            "max": 23,
-            "step": 1,
-            "help": "每天几点推送收支日报，按北京时间（UTC+8），每天最多一次",
-            "order": 75,
-            "show_if": {"scratch_stats_enabled": True},
-        },
-        "scratch_stats_report_minute": {
-            "type": "number",
-            "default": 55,
-            "label": "日报时间(分)",
-            "section": "刮奖",
-            "min": 0,
-            "max": 59,
-            "step": 1,
-            "help": "日报的分钟位；调度按整点对齐，小时位由插件按北京时间自判",
-            "order": 76,
-            "show_if": {"scratch_stats_enabled": True},
         },
         "scratch_stats_retention_days": {
             "type": "number",
@@ -738,12 +715,13 @@ __plugin__ = {
             "min": 7,
             "max": 365,
             "step": 1,
-            "help": "逐张流水保留天数，推日报时自动裁剪超期条目",
+            "help": "逐张流水保留天数，推战况汇总时自动裁剪超期条目",
             "order": 77,
             "show_if": {"scratch_stats_enabled": True},
         },
     },
     "changelog": (
+        "v1.31.6 掉落守卫仅错误告警并按类节流一小时；轮盘抽奖后合并十点半与刮奖每日战况，取消刮奖独立日报。\n"
         "v1.31.5 十点半只累计连续的我方空桌；发现别人开庄或我方庄家局有玩家参与时清零并恢复自动开庄。\n"
         "v1.31.3 十点半庄家结算日志显示门户返回的胜负文案，补录开庄、要牌、停牌、结算与冷却的实测契约。\n"
         "- 修复庄家爆牌后未停牌：门户允许时显式停牌，避免卡在庄家抓牌阶段直至超时。\n"

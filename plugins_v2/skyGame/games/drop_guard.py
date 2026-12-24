@@ -9,7 +9,7 @@
 #
 # 时段的切换点是整点（实测按小时轮换）：跨整点即视为新时段、配额必然刷新，
 # paused() 直接解除暂停——不用等 interval 周期的 /info 回执才恢复（v1.23.7）；
-# /info 回执仅用于刷新剩余数与状态翻转通知。
+# /info 回执仅用于刷新剩余数与记录状态翻转日志。
 #
 # 对外只有三个入口，全插件的「掉落配额」口径都从这里出（不要再另开一份 /info 解析）：
 #   paused(ctx)      各游戏用：满了就别新加入
@@ -20,7 +20,7 @@
 #   dropguard:remaining   最近一次 /info 解析出的本时段剩余掉落
 #   dropguard:checked_ts  最近一次成功解析 /info 回复的时间
 #   dropguard:sent_ts     最近一次发送 /info 的时间（防无回复时重复发送、也用于 refresh 节流）
-#   dropguard:paused      当前暂停状态（用于状态翻转时只通知一次）
+#   dropguard:paused      当前暂停状态（用于记录状态翻转）
 
 from __future__ import annotations
 
@@ -111,11 +111,7 @@ def parse_remaining(text: str) -> int | None:
 
 
 async def apply_reply(ctx: object, text: str, announce: bool = True) -> bool:
-    """解析 /info 回复更新剩余数；暂停状态翻转时通知一次。返回是否解析成功。
-
-    announce=False 用于「守卫没开但有人主动查了 /info」（刮奖兜底要数字）：照常入账，
-    只是不播报「已暂停游戏参与」——那时游戏根本没被暂停，报了是假消息。
-    """
+    """解析 /info 回复更新剩余数；状态翻转只记日志，announce 保留兼容旧调用方。"""
     remaining = parse_remaining(text)
     if remaining is None:
         return False
@@ -129,9 +125,6 @@ async def apply_reply(ctx: object, text: str, announce: bool = True) -> bool:
         )
         return True
     ctx.kv.set(_KV_PAUSED, now_paused)
-    if not announce:
-        ctx.log.info("掉落守卫：本时段剩余掉落转为 %d", remaining)
-        return True
     msg = (
         "🪙 天空小秘游戏掉落配额已满（本时段游戏剩余 0），十点半/炸金花暂停轮询与新加入"
         "（养马不受影响），时段刷新后自动恢复"
@@ -139,10 +132,6 @@ async def apply_reply(ctx: object, text: str, announce: bool = True) -> bool:
         else f"🪙 天空小秘游戏掉落剩余 {remaining}，恢复游戏参与"
     )
     ctx.log.info(msg)
-    try:
-        await ctx.notify(msg, category="掉落守卫")
-    except Exception as e:
-        ctx.log.warning("掉落守卫通知发送失败（渠道暂不可用）: %r", e)
     return True
 
 
@@ -162,6 +151,24 @@ def _guard_interval_minutes(ctx: object) -> int:
     except (TypeError, ValueError):
         n = _DEFAULT_INTERVAL_MIN
     return min(60, max(5, n))
+
+
+async def _alert(ctx: object, kind: str, message: str) -> None:
+    """同类错误一小时只告警一次；渠道失败不打断守卫。"""
+    key = f"dropguard:alert_ts:{kind}"
+    now = time.time()
+    try:
+        last = float(ctx.kv.get(key, 0) or 0)
+    except (TypeError, ValueError):
+        last = 0.0
+    if last and now - last < 3600:
+        ctx.log.info("掉落守卫：%s 告警节流，仅记录日志", kind)
+        return
+    ctx.kv.set(key, now)
+    try:
+        await ctx.notify(message, level="warning", category="掉落守卫")
+    except Exception as exc:
+        ctx.log.warning("掉落守卫告警发送失败（渠道暂不可用）: %r", exc)
 
 
 async def _send_info(ctx: object) -> bool:
@@ -201,6 +208,7 @@ async def _send_info(ctx: object) -> bool:
             "掉落守卫 /info 发送失败: target=%s senders=%s last_err=%r",
             target, [label for label, _ in senders], last_err,
         )
+        await _alert(ctx, "send_fail", "掉落守卫 /info 发送失败：无可用发送通道或全部发送失败，请检查账号连接")
         return False
     ctx.kv.set(_KV_SENT_TS, time.time())
     ctx.log.info("掉落守卫：已私聊 bot %s 发送 /info", target)
@@ -280,15 +288,17 @@ def start(ctx: object) -> None:
             return
         if await apply_reply(ctx, text, announce=_guard_enabled(ctx)):
             ctx.log.debug("掉落守卫：捕获 /info 回复 msg=%s", message.id)
-        elif _guard_enabled(ctx):
+        else:
             # 观测点：handler 触发但无配额行——用于区分「filter 没匹配」与「回复格式变了」
             ctx.log.info("掉落守卫：捕获 bot 私聊消息但未匹配配额行: %s", text[:200])
+            await _alert(ctx, "parse_fail", "掉落守卫：捕获 bot 私聊消息但未匹配配额行，请检查 /info 回复格式")
 
     async def _tick() -> None:
         try:
             await _guard_tick(ctx)
         except Exception as e:
             ctx.log.error("掉落守卫 tick 异常: %r", e)
+            await _alert(ctx, "tick_error", "掉落守卫 tick 异常，请检查插件错误日志")
 
     minutes = _guard_interval_minutes(ctx)
     ctx.schedule(_tick, "cron", minute=f"*/{minutes}", id="drop_guard_tick")

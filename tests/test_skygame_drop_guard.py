@@ -10,6 +10,7 @@ from __future__ import annotations
 import inspect
 import json
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -67,6 +68,7 @@ class _GuardCtx:
         self.config: dict[str, object] = {}
         self.user = _FakeUser()
         self.notifications: list[str] = []
+        self.notification_options: list[dict[str, object]] = []
         self.schedules: list[tuple[object, str, dict[str, object]]] = []
 
     def schedule(self, fn: object, mode: str, **kwargs: object) -> None:
@@ -74,6 +76,7 @@ class _GuardCtx:
 
     async def notify(self, message: str, *args: object, **kwargs: object) -> None:
         self.notifications.append(message)
+        self.notification_options.append(dict(kwargs))
 
 
 def _set_full(ctx: _GuardCtx, remaining: int = 0, age: float = 0.0) -> None:
@@ -153,10 +156,11 @@ async def test_apply_reply_records_number_even_when_guard_off() -> None:
     assert await dg.apply_reply(ctx, "当前时段剩余掉落: 聊天 3 · 游戏 0", announce=False)
     assert ctx.kv.get(dg._KV_REMAINING) == 0
     assert ctx.notifications == []
-    # 守卫开着时同样这条翻转要通知（游戏真的停了）
+    # 守卫开着时翻转也只记日志
     ctx2 = _GuardCtx()
     assert await dg.apply_reply(ctx2, "当前时段剩余掉落: 聊天 3 · 游戏 0")
-    assert len(ctx2.notifications) == 1 and "配额已满" in ctx2.notifications[0]
+    assert ctx2.notifications == []
+    assert any("配额已满" in msg for _, msg in ctx2.log.records)
 
 
 def test_parse_remaining_new_and_legacy_format() -> None:
@@ -193,37 +197,41 @@ def test_parse_remaining_shared_pool_format() -> None:
 
 
 async def test_apply_reply_shared_pool_pauses_and_resumes() -> None:
-    """共享池格式下暂停/恢复状态机与旧格式一致：0 暂停、回升恢复，翻转各通知一次。"""
+    """共享池格式下暂停/恢复状态机与旧格式一致：0 暂停、回升恢复，翻转仅记日志。"""
     ctx = _GuardCtx()
     assert await dg.apply_reply(ctx, "当前时段剩余掉落: 共享 0 / 4 次（聊天和游戏）") is True
     assert ctx.kv.get(dg._KV_REMAINING) == 0
     assert dg.paused(ctx) is True
-    assert len(ctx.notifications) == 1 and "配额已满" in ctx.notifications[0]
-    # 状态不变不重复通知
+    assert ctx.notifications == []
+    assert any("配额已满" in msg for _, msg in ctx.log.records)
+    # 状态不变同样不推送
     await dg.apply_reply(ctx, "当前时段剩余掉落: 共享 0 / 4 次（聊天和游戏）")
-    assert len(ctx.notifications) == 1
-    # 整点后回升 → 恢复并通知
+    assert ctx.notifications == []
+    # 整点后回升 → 恢复但不推送
     await dg.apply_reply(ctx, "当前时段剩余掉落: 共享 4 / 4 次（聊天和游戏）")
     assert dg.paused(ctx) is False
-    assert len(ctx.notifications) == 2 and "恢复" in ctx.notifications[1]
+    assert ctx.notifications == []
+    assert any("恢复" in msg for _, msg in ctx.log.records)
 
 
 @pytest.mark.asyncio
-async def test_apply_reply_toggles_pause_and_notifies_once() -> None:
+async def test_apply_reply_toggles_pause_without_notifying() -> None:
     ctx = _GuardCtx()
 
     assert await dg.apply_reply(ctx, "📊 统计\n当前时段剩余掉落: 聊天 3 · 游戏 0\n今日掉落 12") is True
     assert dg.paused(ctx) is True
-    assert len(ctx.notifications) == 1 and "暂停" in ctx.notifications[0]
+    assert ctx.notifications == []
+    assert any("暂停" in msg for _, msg in ctx.log.records)
 
-    # 状态不变不重复通知
+    # 状态不变同样不推送
     await dg.apply_reply(ctx, "当前时段剩余掉落: 聊天 1 · 游戏 0")
-    assert len(ctx.notifications) == 1
+    assert ctx.notifications == []
 
-    # 时段刷新恢复：再通知一次
+    # 时段刷新恢复：只记日志
     await dg.apply_reply(ctx, "当前时段剩余掉落: 聊天 3 · 游戏 5")
     assert dg.paused(ctx) is False
-    assert len(ctx.notifications) == 2 and "恢复" in ctx.notifications[1]
+    assert ctx.notifications == []
+    assert any("恢复" in msg for _, msg in ctx.log.records)
 
     # 无关消息不解析、不改动状态
     assert await dg.apply_reply(ctx, "你好，需要什么帮助？") is False
@@ -274,6 +282,97 @@ async def test_guard_tick_send_failure_does_not_raise() -> None:
     ctx.user.raw = None  # type: ignore[attr-defined]
     await dg._guard_tick(ctx)  # 吞异常只记日志
     assert any("发送失败" in msg for _, msg in ctx.log.records)
+
+
+@pytest.mark.parametrize("missing_sender", [False, True])
+async def test_send_failure_warns_once_per_hour(monkeypatch: pytest.MonkeyPatch, missing_sender: bool) -> None:
+    ctx = _GuardCtx()
+    now = [10000.0]
+    monkeypatch.setattr(dg.time, "time", lambda: now[0])
+
+    async def fake_broken_send(*args: object) -> None:
+        raise RuntimeError("网络错误")
+
+    if missing_sender:
+        ctx.user = None
+    else:
+        ctx.user.send = fake_broken_send
+    assert not await dg._send_info(ctx)
+    now[0] += 3599
+    assert not await dg._send_info(ctx)
+    assert len(ctx.notifications) == 1
+    assert ctx.notification_options == [{"level": "warning", "category": "掉落守卫"}]
+    now[0] += 1
+    assert not await dg._send_info(ctx)
+    assert len(ctx.notifications) == 2
+    assert ctx.kv.get("dropguard:alert_ts:send_fail") == now[0]
+    assert sum("发送失败" in msg for _, msg in ctx.log.records) >= 3
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_private_parse_failure_and_tick_error_alerts_are_independent(
+    monkeypatch: pytest.MonkeyPatch,
+    enabled: bool,
+) -> None:
+    ctx = _GuardCtx()
+    ctx.config = {"drop_guard_enabled": enabled}
+    handlers = []
+
+    def fake_on_message() -> object:
+        def register(fn: object) -> object:
+            handlers.append(fn)
+            return fn
+
+        return register
+
+    ctx.on_message = fake_on_message
+    now = [10000.0]
+    monkeypatch.setattr(dg.time, "time", lambda: now[0])
+    dg.start(ctx)
+    message = SimpleNamespace(
+        text="回复格式变了",
+        message="",
+        id=1,
+        sender=SimpleNamespace(id=dg._DEFAULT_BOT, username=""),
+    )
+    event = SimpleNamespace(message=message, is_private=True)
+    await handlers[0](event)
+    now[0] += 3599
+    await handlers[0](event)
+    assert len(ctx.notifications) == 1
+    assert "配额行" in ctx.notifications[0]
+    assert sum("未匹配配额行" in msg for _, msg in ctx.log.records) == 2
+
+    async def fake_tick(ctx: object) -> None:
+        raise RuntimeError("调度失败")
+
+    monkeypatch.setattr(dg, "_guard_tick", fake_tick)
+    tick = ctx.schedules[0][0]
+    await tick()
+    await tick()
+    assert len(ctx.notifications) == 2
+    assert "tick 异常" in ctx.notifications[1]
+    assert all(options == {"level": "warning", "category": "掉落守卫"} for options in ctx.notification_options)
+    now[0] += 1
+    await handlers[0](event)
+    assert len(ctx.notifications) == 3
+    assert ctx.kv.get("dropguard:alert_ts:parse_fail") == now[0]
+    assert ctx.kv.get("dropguard:alert_ts:tick_error") == now[0] - 1
+
+
+async def test_parse_alert_ignores_groups_other_senders_and_drop_messages() -> None:
+    ctx = _GuardCtx()
+    handlers = []
+    ctx.on_message = lambda: lambda fn: handlers.append(fn) or fn
+    dg.start(ctx)
+    for private, sender_id, text in [
+        (False, dg._DEFAULT_BOT, "无配额"),
+        (True, 123, "无配额"),
+        (True, dg._DEFAULT_BOT, "获得银元奖励"),
+    ]:
+        message = SimpleNamespace(text=text, message="", sender=SimpleNamespace(id=sender_id))
+        await handlers[0](SimpleNamespace(message=message, is_private=private))
+    assert ctx.notifications == []
 
 
 # ── start 接线 ──

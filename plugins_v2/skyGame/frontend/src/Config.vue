@@ -50,8 +50,6 @@ const DEFAULTS = {
   scratch_reveal_delay: 0.6,
   scratch_max_consecutive_loss: 5,
   scratch_stats_enabled: true,
-  scratch_stats_report_hour: 23,
-  scratch_stats_report_minute: 55,
   scratch_stats_retention_days: 90,
   // 炸金花
   zjh_enabled: true,
@@ -692,27 +690,17 @@ async function renewNow() {
             <div class="card-h">收支统计</div>
             <label class="row switch">
               <input v-model="cfg.scratch_stats_enabled" type="checkbox" />
-              <span>逐张记账 + 每日收支日报</span>
+              <span>逐张记账 + 每日战况汇总</span>
             </label>
             <span class="help" style="margin-top:-4px">
               只记刮奖本身的派奖/成本/净额（净额按门户给出的、已扣结算手续费），账号级总额不记账；
-              单张结果不推送，只在每日日报汇总。
+              单张结果不推送，每日随幸运轮盘抽奖一起推送战况汇总。
             </span>
             <div class="grid">
               <div class="fld">
-                <span class="lbl">日报时间(时)</span>
-                <input v-model.number="cfg.scratch_stats_report_hour" class="inp" type="number" min="0" max="23" step="1" />
-                <span class="help">按北京时间（UTC+8），每天最多一次</span>
-              </div>
-              <div class="fld">
-                <span class="lbl">日报时间(分)</span>
-                <input v-model.number="cfg.scratch_stats_report_minute" class="inp" type="number" min="0" max="59" step="1" />
-                <span class="help">调度按此分钟位整点对齐</span>
-              </div>
-              <div class="fld">
                 <span class="lbl">流水保留天数</span>
                 <input v-model.number="cfg.scratch_stats_retention_days" class="inp" type="number" min="7" max="365" step="1" />
-                <span class="help">推日报时自动裁剪超期逐张流水</span>
+                <span class="help">推战况汇总时自动裁剪超期逐张流水</span>
               </div>
             </div>
           </section>

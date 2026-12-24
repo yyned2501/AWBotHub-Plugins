@@ -433,25 +433,27 @@ def test_report_text_books_only_scratch_income(tmp_path: Path) -> None:
     assert "余额" not in text and "今日收入" not in text  # 不混账号级总额
 
 
-async def test_report_tick_once_per_day_at_configured_hour(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_daily_bucket_reads_only_requested_day(tmp_path: Path) -> None:
     ctx = _ScratchCtx(str(tmp_path))
-    day = sc._day_key()
-    ctx.kv.set(sc._KV_REPORT_DAY, day)  # 今天已经推过
-    monkeypatch.setattr(sc, "_report_hour", lambda cfg: sc._cn_now().hour)
-    await sc.report_tick(ctx)
+    assert sc.daily_bucket(ctx, "2000-01-01") == sc._empty_bucket()
+    sc.record_card(ctx, {}, {"card_id": 1, "cells": 1, "cost": 100, "payout": 130, "net": 30})
+    assert sc.daily_bucket(ctx, sc._day_key())["net"] == 30
+    assert sc.daily_bucket(ctx, "2000-01-01")["cards"] == 0
     assert ctx.notifications == []
 
-    ctx.kv.delete(sc._KV_REPORT_DAY)
-    ctx.config = {"scratch_stats_enabled": True, "scratch_stats_retention_days": 90}
-    await sc.report_tick(ctx)
-    assert len(ctx.notifications) == 1 and ctx.kv.get(sc._KV_REPORT_DAY) == day
 
-    ctx.config = {"scratch_stats_enabled": False}
-    ctx.kv.delete(sc._KV_REPORT_DAY)
-    await sc.report_tick(ctx)
-    assert len(ctx.notifications) == 1  # 关掉统计不再推
+def test_prune_removes_expired_ledger_and_daily_bucket(tmp_path: Path) -> None:
+    ctx = _ScratchCtx(str(tmp_path))
+    sc.record_card(ctx, {}, {"card_id": 1, "cells": 1, "cost": 100, "payout": 130, "net": 30})
+    with (tmp_path / sc._LEDGER_FILE).open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"date": "2000-01-01"}) + "\n")
+    data = sc._stats_load(ctx)
+    data["2000-01-01"] = sc._empty_bucket()
+    sc._stats_save(ctx, data)
+    sc.prune(ctx, 7)
+    assert "2000-01-01" not in sc._stats_load(ctx)
+    rows = [json.loads(line) for line in (tmp_path / sc._LEDGER_FILE).read_text().splitlines()]
+    assert len(rows) == 1 and rows[0]["date"] == sc._day_key()
 
 
 # ── 调度接线 ──
@@ -464,7 +466,7 @@ def test_start_registers_zero_arg_ticks() -> None:
     ctx.config = {"scratch_enabled": True, "scratch_fallback_minute": 50}
     sc.start(ctx)
 
-    assert len(ctx.schedules) == 2
+    assert len(ctx.schedules) == 1
     tick = next(item for item in ctx.schedules if item[2].get("id") == "scratch_fallback")
     assert tick[1] == "interval" and tick[2]["seconds"] == sc._TICK_SECONDS
     assert len(inspect.signature(tick[0]).parameters) == 0  # 平台零参调用

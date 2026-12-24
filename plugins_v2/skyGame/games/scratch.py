@@ -21,7 +21,6 @@
 # kv 键：
 #   scratch:loss      连续亏损张数（净 <0 累加，回本清零）
 #   scratch:halt_day  连亏达上限后停刮的归属日（北京时间 YYYY-MM-DD，次日自动恢复）
-#   scratch:report_day 最近一次推收支日报的日期（同一小时窗口内幂等）
 
 from __future__ import annotations
 
@@ -39,8 +38,6 @@ from .hdsky import HdskyClient, resolve_proxy
 _SCRATCH_PATH = "/api/portal/scratch"
 _DEFAULT_CELL_COST = 100
 _DEFAULT_FALLBACK_MINUTE = 50
-_DEFAULT_REPORT_HOUR = 23
-_DEFAULT_REPORT_MINUTE = 55
 _TICK_SECONDS = 60
 _SKIP_LOG_GAP = 600.0  # 「本轮为何不刮」最多 10 分钟提示一次，防刷日志
 _INFO_RETRY_GAP = 600.0  # 剩余掉落未知时，最多 10 分钟催一次 /info（bot 不回话也不刷屏）
@@ -51,7 +48,6 @@ _DAILY_FILE = "scratch_daily.json"  # 按日聚合缓存（原子替换写入）
 
 _KV_LOSS = "scratch:loss"
 _KV_HALT_DAY = "scratch:halt_day"
-_KV_REPORT_DAY = "scratch:report_day"
 
 # 单张卡的串行互斥：一张 9 格加上网络重试可能超过一个 tick 周期，避免两轮同时刮同一张
 _playing = False
@@ -259,20 +255,6 @@ def _stats_enabled(cfg: dict) -> bool:
     return bool(cfg.get("scratch_stats_enabled", True))
 
 
-def _report_hour(cfg: dict) -> int:
-    try:
-        return min(23, max(0, int(cfg.get("scratch_stats_report_hour", _DEFAULT_REPORT_HOUR))))
-    except (TypeError, ValueError):
-        return _DEFAULT_REPORT_HOUR
-
-
-def _report_minute(cfg: dict) -> int:
-    try:
-        return min(59, max(0, int(cfg.get("scratch_stats_report_minute", _DEFAULT_REPORT_MINUTE))))
-    except (TypeError, ValueError):
-        return _DEFAULT_REPORT_MINUTE
-
-
 def _stats_path(ctx: object, name: str) -> str:
     """统计文件路径：ctx.data_dir 不可写时退 /tmp（不让统计把游戏循环搞崩）。"""
     base = str(getattr(ctx, "data_dir", "") or "") or "/tmp"
@@ -371,7 +353,13 @@ def report_text(day: str, bucket: dict, history: dict, trend_days: int = 7) -> s
     return "\n".join(lines)
 
 
-def _stats_prune(ctx: object, days: int) -> None:
+def daily_bucket(ctx: object, day: str) -> dict:
+    """读取指定日期刮奖聚合；当日无记录时返回零值桶。"""
+    bucket = _stats_load(ctx).get(day)
+    return bucket if isinstance(bucket, dict) else _empty_bucket()
+
+
+def prune(ctx: object, days: int) -> None:
     """裁剪逐张流水到最近 days 天，并同步清掉超期的日汇总。"""
     keep = max(1, int(days or 90))
     cutoff = _day_key(time.time() - keep * 86400)
@@ -493,40 +481,14 @@ async def fallback_tick(ctx: object) -> None:
     await drop_guard.refresh(ctx)
 
 
-async def report_tick(ctx: object) -> None:
-    """收支日报：cron 每小时的第 N 分触发，只有北京时间的日报整点才真发。
-
-    容器时区不可信（平台宿主可能是 UTC），所以不用 hour= 换算，按北京小时自判。
-    """
-    cfg = ctx.config
-    if not _stats_enabled(cfg) or _cn_now().hour != _report_hour(cfg):
-        return
-    day = _day_key()
-    if str(ctx.kv.get(_KV_REPORT_DAY, "") or "") == day:
-        return
-    data = _stats_load(ctx)
-    bucket = data.get(day)
-    text = report_text(day, bucket if isinstance(bucket, dict) else _empty_bucket(), data)
-    ctx.kv.set(_KV_REPORT_DAY, day)
-    ctx.log.info("📊 刮奖日报 %s", text.replace("\n", " ｜ ")[:600])
-    try:
-        await ctx.notify(text, level="info", category="刮奖")
-    except Exception as exc:  # noqa: BLE001 - 推送失败不影响统计
-        ctx.log.warning("刮奖日报推送失败: %r", exc)
-    try:
-        _stats_prune(ctx, int(cfg.get("scratch_stats_retention_days", 90) or 90))
-    except Exception as exc:  # noqa: BLE001 - 裁剪失败不影响刮奖
-        ctx.log.warning("刮奖流水裁剪异常: %r", exc)
-
-
 def start(ctx: object) -> None:
-    """注册兜底 tick（60 秒）与收支日报（cron 分钟位对齐）。"""
+    """注册兜底 tick（60 秒）；统计汇总由轮盘抽奖后统一推送。"""
     cfg = ctx.config
     if not _enabled(cfg):
         ctx.log.info("刮奖兜底未启用")
         return
     if not callable(getattr(ctx, "schedule", None)):
-        ctx.log.warning("平台无 ctx.schedule，刮奖兜底与日报均不启动")
+        ctx.log.warning("平台无 ctx.schedule，刮奖兜底不启动")
         return
 
     async def _tick() -> None:
@@ -535,15 +497,7 @@ def start(ctx: object) -> None:
         except Exception as exc:  # noqa: BLE001 - 单轮异常不拖垮调度
             ctx.log.error("刮奖兜底 tick 异常: %r", exc)
 
-    async def _report() -> None:
-        try:
-            await report_tick(ctx)
-        except Exception as exc:  # noqa: BLE001 - 日报异常不拖垮调度
-            ctx.log.error("刮奖日报 tick 异常: %r", exc)
-
     ctx.schedule(_tick, "interval", seconds=_TICK_SECONDS, id="scratch_fallback")
-    if _stats_enabled(cfg):
-        ctx.schedule(_report, "cron", minute=_report_minute(cfg), id="scratch_report")
     ctx.log.info(
         "刮奖兜底已启动（每小时 %d 分起，游戏剩余 >0 就用门户刮刮乐刮到归零，每张刮完催一次 /info）",
         _fallback_minute(cfg),

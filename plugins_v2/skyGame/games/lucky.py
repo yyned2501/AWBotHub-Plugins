@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import datetime
 
-from . import ai_review, hdsky_auth
+from . import ai_review, daily_report, hdsky_auth
 from .hdsky import HdskyClient, request_key, resolve_proxy
 
 _KV_LAST_DRAW_DATE = "lucky:last_draw_date"
@@ -51,22 +51,6 @@ def should_draw(cfg: dict, kv: object, now: datetime.datetime | None = None) -> 
     return cur >= _draw_minutes(cfg)
 
 
-def _format_result(result: dict) -> str:
-    """把 spin 响应结构化成推送文案。"""
-    lines = [f"🎰 幸运轮盘免费抽奖 ×{result.get('freeSpinCount', 0)} 已执行"]
-    for item in result.get("summary") or []:
-        label = item.get("label") or "未知奖品"
-        count = item.get("count", 1)
-        lines.append(f"- {label} ×{count}" if "×" not in label else f"- {label}")
-    silver = result.get("silverGain", 0)
-    balance = result.get("balanceAfter")
-    tail = f"获得银元 {silver:,}" if silver else "未获得银元"
-    if balance is not None:
-        tail += f"，余额 {balance:,}"
-    lines.append(tail)
-    return "\n".join(lines)
-
-
 async def draw_free_spins(ctx: object, cfg: dict, client: HdskyClient) -> bool:
     """查询剩余免费次数并一次抽完；成功返回 True（调用方负责记日期）。"""
     data = await client.get(_LUCKY_PATH)
@@ -84,12 +68,9 @@ async def draw_free_spins(ctx: object, cfg: dict, client: HdskyClient) -> bool:
         err = (result or {}).get("message") or resp.get("_error") or "未知错误"
         ctx.log.warning("幸运轮盘抽奖失败: %s", err)
         return False
-    msg = _format_result(result)
+    msg = daily_report.format_lucky_result(result)
     ctx.log.info("幸运轮盘：%s", msg.replace("\n", "；"))
-    try:
-        await ctx.notify(msg, category="幸运轮盘")
-    except Exception as e:
-        ctx.log.warning("幸运轮盘通知发送失败（渠道暂不可用）: %r", e)
+    await daily_report.send_report(ctx, cfg, result)
     # AI 评价（v1.23.16）：抽奖结果有输有赢，开关在「AI 评价」配置
     await ai_review.review(ctx, cfg, "lucky", int(result.get("silverGain", 0) or 0), msg, actions="幸运轮盘免费抽奖")
     return True

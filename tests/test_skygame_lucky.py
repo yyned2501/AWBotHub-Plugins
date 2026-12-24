@@ -7,10 +7,13 @@ from __future__ import annotations
 
 import datetime
 import inspect
+import json
+from pathlib import Path
 
 import pytest
 
 import plugins_v2.skyGame.games.lucky as lucky
+from plugins_v2.skyGame.games import scratch
 from tests.test_skygame_tenhalf import _FakeClient, _FakeCtx
 
 # ── 时刻解析 ──
@@ -62,8 +65,9 @@ def _spin_ok(count: int) -> dict[str, object]:
 
 
 @pytest.mark.asyncio
-async def test_draw_free_spins_draws_all_in_one_batch() -> None:
+async def test_draw_free_spins_draws_all_in_one_batch(tmp_path: Path) -> None:
     ctx = _FakeCtx()
+    ctx.data_dir = str(tmp_path)
     client = _FakeClient({"ok": True, "lucky": {"freeSpins": 3}}, _spin_ok(3))
 
     assert await lucky.draw_free_spins(ctx, {}, client)
@@ -77,18 +81,21 @@ async def test_draw_free_spins_draws_all_in_one_batch() -> None:
 
 
 @pytest.mark.asyncio
-async def test_draw_free_spins_no_free_returns_true_without_post() -> None:
+async def test_draw_free_spins_no_free_returns_true_without_post(tmp_path: Path) -> None:
     ctx = _FakeCtx()
+    ctx.data_dir = str(tmp_path)
     client = _FakeClient({"ok": True, "lucky": {"freeSpins": 0}}, {})
 
     assert await lucky.draw_free_spins(ctx, {}, client)
 
     assert client.posts == []  # 无免费次数不请求 spin，但记日期避免当天反复查询
+    assert ctx.notifications == []
 
 
 @pytest.mark.asyncio
-async def test_draw_free_spins_state_error_returns_false() -> None:
+async def test_draw_free_spins_state_error_returns_false(tmp_path: Path) -> None:
     ctx = _FakeCtx()
+    ctx.data_dir = str(tmp_path)
     client = _FakeClient({"_error": "门户 Cookie 已过期"}, {})
 
     assert not await lucky.draw_free_spins(ctx, {}, client)
@@ -96,8 +103,9 @@ async def test_draw_free_spins_state_error_returns_false() -> None:
 
 
 @pytest.mark.asyncio
-async def test_draw_free_spins_spin_failure_returns_false_no_notify() -> None:
+async def test_draw_free_spins_spin_failure_returns_false_no_notify(tmp_path: Path) -> None:
     ctx = _FakeCtx()
+    ctx.data_dir = str(tmp_path)
     fail = {"ok": True, "result": {"ok": False, "message": "服务繁忙"}}
     client = _FakeClient({"ok": True, "lucky": {"freeSpins": 2}}, fail)
 
@@ -106,8 +114,9 @@ async def test_draw_free_spins_spin_failure_returns_false_no_notify() -> None:
 
 
 @pytest.mark.asyncio
-async def test_draw_free_spins_notify_failure_swallowed() -> None:
+async def test_draw_free_spins_notify_failure_swallowed(tmp_path: Path) -> None:
     ctx = _FakeCtx()
+    ctx.data_dir = str(tmp_path)
 
     async def _boom(*args: object, **kwargs: object) -> None:
         raise RuntimeError("渠道不可用")
@@ -116,6 +125,133 @@ async def test_draw_free_spins_notify_failure_swallowed() -> None:
     client = _FakeClient({"ok": True, "lucky": {"freeSpins": 1}}, _spin_ok(1))
 
     assert await lucky.draw_free_spins(ctx, {}, client)  # 通知失败不影响抽奖结果
+
+
+async def test_draw_sends_one_daily_report_with_all_games(tmp_path: Path) -> None:
+    ctx = _FakeCtx()
+    ctx.data_dir = str(tmp_path)
+    day = scratch._day_key()
+    ctx.kv.set(
+        "tenhalf:stats",
+        json.dumps(
+            {
+                "total": {"net": 99999},
+                "daily": {"date": day, "rounds": 3, "wins": 2, "losses": 1, "net": -100},
+            }
+        ),
+    )
+    scratch.record_card(ctx, {}, {"card_id": 1, "cells": 2, "cost": 200, "payout": 250, "net": 40})
+    scratch.record_card(ctx, {}, {"card_id": 2, "cells": 1, "cost": 100, "payout": 0, "net": -100})
+    response = _spin_ok(3)
+    response["result"]["summary"].append({"label": "小奖品", "count": 2})
+    client = _FakeClient({"lucky": {"freeSpins": 3}}, response)
+
+    assert await lucky.draw_free_spins(ctx, {}, client)
+
+    assert len(ctx.notifications) == 1
+    text = ctx.notifications[0][0]
+    assert f"📊 天空游戏 · 每日战况（{day}）" in text
+    assert "免费抽奖 ×3" in text and "TG铁牌勋章" in text
+    assert "- 小奖品 ×2" in text and "获得银元 810，余额 117,730" in text
+    assert "十点半" in text and "3局 2胜/1负 -100" in text
+    assert "刮奖" in text and "2 张" in text
+    assert "派奖 250 / 成本 300 → 净 -60" in text
+    assert "回本 1 张 · 亏损 1 张" in text
+    assert text.endswith("合计净 +650 银元")
+
+
+@pytest.mark.parametrize("daily", [None, {"date": "2000-01-01", "net": 99999}])
+async def test_daily_report_treats_missing_or_old_day_as_zero(tmp_path: Path, daily: object) -> None:
+    ctx = _FakeCtx()
+    ctx.data_dir = str(tmp_path)
+    if daily is not None:
+        ctx.kv.set("tenhalf:stats", json.dumps({"daily": daily}))
+    client = _FakeClient({"lucky": {"freeSpins": 1}}, _spin_ok(1))
+    assert await lucky.draw_free_spins(ctx, {}, client)
+    assert len(ctx.notifications) == 1
+    text = ctx.notifications[0][0]
+    assert "0局 0胜/0负 +0" in text
+    assert "当日无卡片结算" in text
+    assert text.endswith("合计净 +810 银元")
+
+
+async def test_notify_failure_still_records_draw_date_and_runs_ai_review(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    ctx = _FakeCtx()
+    ctx.data_dir = str(tmp_path)
+    ctx.config = {"lucky_draw_time": "00:00", "auth_auto_renew": False}
+    client = _FakeClient({"lucky": {"freeSpins": 1}}, _spin_ok(1))
+    reviews = []
+
+    class FakeLuckyClient:
+        def __init__(self, **kwargs: object) -> None:
+            pass
+
+        async def __aenter__(self) -> FakeLuckyClient:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            pass
+
+        def configure(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        async def get(self, path: str) -> dict:
+            return await client.get(path)
+
+        async def post(self, path: str, body: dict) -> dict:
+            return await client.post(path, body)
+
+    async def fake_notify(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("渠道不可用")
+
+    async def fake_review(ctx: object, cfg: dict, game: str, net: int, text: str, **kwargs: object) -> None:
+        reviews.append((game, net, text))
+
+    ctx.notify = fake_notify
+    monkeypatch.setattr(lucky, "HdskyClient", FakeLuckyClient)
+    monkeypatch.setattr(lucky.ai_review, "review", fake_review)
+    await lucky._lucky_tick(ctx)
+    assert ctx.kv.get(lucky._KV_LAST_DRAW_DATE) == datetime.date.today().isoformat()
+    assert len(reviews) == 1 and reviews[0][:2] == ("lucky", 810)
+    assert "免费抽奖 ×1" in reviews[0][2] and "十点半" not in reviews[0][2]
+    assert any("汇总推送失败" in msg for _, msg in ctx.log.records)
+
+
+@pytest.mark.parametrize("stats_enabled", [True, False])
+async def test_daily_report_prunes_only_when_stats_enabled(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stats_enabled: bool
+) -> None:
+    ctx = _FakeCtx()
+    ctx.data_dir = str(tmp_path)
+    days = []
+    monkeypatch.setattr(scratch, "prune", lambda ctx, retention: days.append(retention))
+    client = _FakeClient({"lucky": {"freeSpins": 1}}, _spin_ok(1))
+    assert await lucky.draw_free_spins(
+        ctx,
+        {
+            "scratch_stats_enabled": stats_enabled,
+            "scratch_stats_retention_days": 7,
+        },
+        client,
+    )
+    assert days == ([7] if stats_enabled else [])
+    assert len(ctx.notifications) == 1
+
+
+async def test_daily_report_prune_failure_does_not_fail_draw(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    ctx = _FakeCtx()
+    ctx.data_dir = str(tmp_path)
+
+    def fake_prune(ctx: object, days: int) -> None:
+        raise OSError("磁盘不可用")
+
+    monkeypatch.setattr(scratch, "prune", fake_prune)
+    client = _FakeClient({"lucky": {"freeSpins": 1}}, _spin_ok(1))
+    assert await lucky.draw_free_spins(ctx, {}, client)
+    assert len(ctx.notifications) == 1
+    assert any("流水裁剪异常" in msg for _, msg in ctx.log.records)
 
 
 # ── 调度接线 ──
