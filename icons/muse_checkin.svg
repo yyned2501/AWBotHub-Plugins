@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="muse" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#a855f7"/>
+      <stop offset="100%" stop-color="#5b21b6"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="24" fill="url(#muse)"/>
+  <!-- 日历与签到对勾 -->
+  <rect x="27" y="32" width="74" height="70" rx="10" fill="#fff" opacity="0.95"/>
+  <path d="M27 53h74" stroke="#ddd6fe" stroke-width="4"/>
+  <path d="M45 26v16m38-16v16" stroke="#ede9fe" stroke-width="7" stroke-linecap="round"/>
+  <path d="m45 77 13 13 26-27" fill="none" stroke="#7c3aed" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

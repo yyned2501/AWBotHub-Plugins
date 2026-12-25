@@ -1,0 +1,103 @@
+"""Muse 自动签到的 V2 静态声明与生命周期入口。"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from .core import setup as _core_setup
+from .core import teardown as _core_teardown
+
+__plugin__ = {
+    "name": "Muse 自动签到",
+    "id": "muse_checkin",
+    "version": "1.0.0",
+    "author": "Yy",
+    "description": "定时私聊 @MusePromoteBot 发 /start，自动点击主菜单「📅 每日签到」按钮并解析结果。",
+    "changelog": (
+        "v1.0.0 更新：\n"
+        "- 新增 Muse 自动签到：定时私聊 @MusePromoteBot 发 /start，"
+        "自动点击主菜单「📅 每日签到」按钮并解析结果"
+    ),
+    "icon": "https://raw.githubusercontent.com/yyned2501/AWBotHub-Plugins/main/icons/muse_checkin.svg",
+    "tags": ["自动签到", "Muse", "Telegram 机器人", "定时任务"],
+    "scope": "user",
+    "default_enabled": False,
+    "plugin_api_version": 2,
+    "config_schema": {
+        "auto_checkin": {
+            "type": "boolean",
+            "default": True,
+            "label": "启用自动签到",
+            "section": "功能开关",
+        },
+        "notify": {
+            "type": "boolean",
+            "default": True,
+            "label": "推送签到结果",
+            "section": "功能开关",
+        },
+        "bot": {
+            "type": "string",
+            "default": "MusePromoteBot",
+            "label": "机器人用户名",
+            "help": "不带 @；默认 MusePromoteBot",
+            "section": "功能开关",
+        },
+        "checkin_interval_hours": {
+            "type": "slider",
+            "min": 1,
+            "max": 12,
+            "step": 1,
+            "default": 4,
+            "label": "重试间隔（小时）",
+            "help": "每天从 0 点起每 N 小时重试一次；今日已成功自动跳过",
+            "section": "定时",
+        },
+        "checkin_minute": {
+            "type": "slider",
+            "min": 0,
+            "max": 59,
+            "step": 1,
+            "default": 7,
+            "label": "触发分钟",
+            "section": "定时",
+        },
+        "reply_timeout": {
+            "type": "slider",
+            "min": 10,
+            "max": 120,
+            "step": 1,
+            "default": 45,
+            "label": "等待回复超时（秒）",
+            "section": "定时",
+        },
+        "run_now": {
+            "type": "action",
+            "label": "立即签到",
+            "action": "run_now",
+            "section": "操作",
+        },
+        "last_result": {
+            "type": "info",
+            "default": "尚未运行",
+            "label": "最近结果",
+            "section": "运行状态",
+        },
+        "checkin_history": {
+            "type": "info",
+            "default": "暂无记录",
+            "label": "最近签到记录",
+            "section": "运行状态",
+        },
+    },
+}
+
+
+async def setup(ctx: Any) -> None:
+    """转发平台初始化。"""
+    await _core_setup(ctx)
+
+
+async def teardown(ctx: Any) -> None:
+    """转发平台卸载。"""
+    await _core_teardown(ctx)
