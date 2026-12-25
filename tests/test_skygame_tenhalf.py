@@ -2087,3 +2087,99 @@ def test_decide_text_uses_proper_comparison_symbol() -> None:
     assert "拿牌ev(50)>停牌ev(20)" in _decide_text(6, [], "hit", 0.5, 0.2)
     assert "拿牌ev(20)<停牌ev(50)" in _decide_text(6, [], "stand", 0.2, 0.5)
     assert "拿牌ev(40)=停牌ev(40)" in _decide_text(6, [], "stand", 0.4, 0.4)
+
+
+# ── 统计口径去重（v1.31.9）──
+
+
+@pytest.mark.asyncio
+async def test_stale_last_result_after_catch_up_marker_does_not_repeat_settlement() -> None:
+    """补扫把标记推到更新的局后，滞后一局的 lastResult 不再每轮重复入账同一局。
+
+    线上复现：joined=81814（已翻篇无结算），lastResult 仍是 81813 → 旧逻辑每轮轮询
+    都重记 81813 并把 last_round 回退成 81813，单局最多被记了 6 次。
+    """
+    ctx = _FakeCtx()
+    ctx.kv.set("tenhalf:joined_round", "779")
+    state = _game(active=False, round_id=779, last_result=_last_result(rid=778, delta=100))
+    client = _FakeClient(state, _OK)
+
+    for _ in range(3):
+        await _once(ctx, {}, client)
+
+    stats = json.loads(str(ctx.kv.get("tenhalf:stats")))
+    assert stats["total"] == {"rounds": 1, "net": 100, "wins": 1, "losses": 0}
+    assert ctx.kv.get("tenhalf:last_round") == "779"
+
+
+@pytest.mark.asyncio
+async def test_own_empty_dealer_settlement_not_counted_as_round() -> None:
+    """我方坐庄空桌（无人报名、dealerDelta=0）不计入战绩局数，只推进连空计数。"""
+    ctx = _FakeCtx()
+    ctx.kv.set("tenhalf:dealer_round", "777")
+    last = {
+        "roundId": 777,
+        "settlement": {"dealerDelta": 0, "results": [], "self": {"role": "dealer", "delta": 0}},
+    }
+    state = _game(active=False, last_result=last)
+    client = _FakeClient(state, _OK)
+
+    await _once(ctx, {}, client)
+    await _once(ctx, {}, client)
+
+    assert ctx.kv.get("tenhalf:stats") is None
+    assert json.loads(str(ctx.kv.get("tenhalf:dealer_empty"))) == {"count": 1}
+    assert ("INFO", "十点半 #777 空桌结算（无人报名），不计入战绩") in ctx.log.records
+
+
+@pytest.mark.asyncio
+async def test_own_dealer_settlement_with_players_still_counted() -> None:
+    """我方坐庄有玩家参与（results 非空）仍按成功参与计 1 局。"""
+    ctx = _FakeCtx()
+    ctx.kv.set("tenhalf:dealer_round", "777")
+    last = _last_result(rid=777, delta=99)
+    settlement = last["settlement"]
+    assert isinstance(settlement, dict)
+    settlement["dealerDelta"] = 99
+    settlement["results"] = [{"displayName": "玩家", "delta": -99}]
+    settlement["self"] = {"role": "dealer", "delta": 99, "text": "庄家赢 +99"}
+
+    await _once(ctx, {}, _FakeClient(_game(active=False, last_result=last), _OK))
+
+    stats = json.loads(str(ctx.kv.get("tenhalf:stats")))
+    assert stats["total"] == {"rounds": 1, "net": 99, "wins": 1, "losses": 0}
+    assert ctx.kv.get("tenhalf:dealers") is None  # 不把我方坐庄写成对手画像
+
+
+@pytest.mark.asyncio
+async def test_dealer_role_settlement_without_tracking_skips_opponent_profile() -> None:
+    """dealer_round 已清/重载后靠 self.role=dealer 认庄家：不写对手画像、不重复计局。"""
+    ctx = _FakeCtx()
+    last = _last_result(rid=777, delta=99)
+    settlement = last["settlement"]
+    assert isinstance(settlement, dict)
+    settlement["dealerDelta"] = 99
+    settlement["results"] = [{"displayName": "玩家", "delta": -99}]
+    settlement["self"] = {"role": "dealer", "delta": 99, "text": "庄家赢 +99"}
+
+    await _once(ctx, {}, _FakeClient(_game(active=False, last_result=last), _OK))
+
+    assert ctx.kv.get("tenhalf:dealers") is None
+    stats = json.loads(str(ctx.kv.get("tenhalf:stats")))
+    assert stats["total"] == {"rounds": 1, "net": 99, "wins": 1, "losses": 0}
+
+
+@pytest.mark.asyncio
+async def test_settled_round_ledger_blocks_replay_after_markers_lost() -> None:
+    """入账底账持久化：去重标记丢失后重放同一局仍只入账一次。"""
+    ctx = _FakeCtx()
+    state = _game(active=False, last_result=_last_result(rid=777, delta=198))
+
+    await _once(ctx, {}, _FakeClient(state, _OK))
+    ctx.kv.delete("tenhalf:last_round")
+    ctx.kv.delete("tenhalf:last_dealer_round")
+    await _once(ctx, {}, _FakeClient(state, _OK))
+
+    stats = json.loads(str(ctx.kv.get("tenhalf:stats")))
+    assert stats["total"]["rounds"] == 1
+    assert json.loads(str(ctx.kv.get("tenhalf:settled_rounds"))) == [777]

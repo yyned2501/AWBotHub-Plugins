@@ -84,6 +84,10 @@ _START_PATH = "/api/portal/tenhalf/start"
 _DECK = [0.5] * 12 + [float(v) for v in range(1, 11) for _ in range(4)]
 
 _STATS_KEY = "tenhalf:stats"
+# 已入账局号底账（最近 N 个）：同一局结算只入账一次。lastResult 滞后一局、
+# 重载后标记丢失或 history 回扫都会重复送达同一局，按局号持久去重（v1.31.9）。
+_SETTLED_ROUNDS_KEY = "tenhalf:settled_rounds"
+_SETTLED_ROUNDS_CAP = 64
 _DEALERS_KEY = "tenhalf:dealers"
 _LAST_ROUND_KEY = "tenhalf:last_round"
 _LAST_ACTION_KEY = "tenhalf:last_action"
@@ -1008,6 +1012,37 @@ def _update_stats(ctx: object, delta: int) -> tuple[dict, dict]:
     return total, daily
 
 
+def _settled_round_nos(ctx: object) -> list[int]:
+    """已入账局号列表（最近 N 个），兼容缺失或损坏的 KV。"""
+    raw = ctx.kv.get(_SETTLED_ROUNDS_KEY, "")
+    try:
+        items = json.loads(raw) if raw else []
+    except (TypeError, ValueError):
+        items = []
+    nos: list[int] = []
+    for item in items if isinstance(items, list) else []:
+        no = _round_no(item)
+        if no >= 0 and no not in nos:
+            nos.append(no)
+    return nos
+
+
+def _already_settled(ctx: object, rid_no: int) -> bool:
+    """该局是否已入过账（重复送达/回扫的判据）。"""
+    return rid_no >= 0 and rid_no in _settled_round_nos(ctx)
+
+
+def _mark_settled(ctx: object, rid_no: int) -> None:
+    """登记已入账局号（只留最近 N 个，防止 KV 膨胀）。"""
+    if rid_no < 0:
+        return
+    nos = _settled_round_nos(ctx)
+    if rid_no in nos:
+        return
+    nos.append(rid_no)
+    ctx.kv.set(_SETTLED_ROUNDS_KEY, json.dumps(nos[-_SETTLED_ROUNDS_CAP:]))
+
+
 async def _safe_notify(ctx: object, message: str, **kwargs: object) -> None:
     """通知失败只记日志不抛出：断网窗口通知渠道不可用时，避免异常冒泡到调度层触发降级。"""
     try:
@@ -1021,10 +1056,14 @@ def _dealer_empty_count(ctx: object) -> int:
     return max(0, _int_or(_load_json(ctx.kv, _DEALER_EMPTY_KEY).get("count")) or 0)
 
 
-def _finish_dealer_round(ctx: object, rid: object, settlement: object) -> None:
-    """结束已确认的本方庄家局，按观察人数和结算结果更新连续空桌次数。"""
+def _finish_dealer_round(ctx: object, rid: object, settlement: object) -> bool:
+    """结束已确认的本方庄家局，按观察人数和结算结果更新连续空桌次数。
+
+    返回是否空桌（无人报名）：空桌局不计入战绩局数（v1.31.9）。
+    """
     seen = _int_or(ctx.kv.get(_DEALER_PLAYERS_SEEN_KEY, 0))
     results = settlement.get("results", []) if isinstance(settlement, dict) else None
+    empty = False
     if (seen is not None and seen > 0) or (isinstance(results, list) and results):
         ctx.kv.set(_DEALER_EMPTY_KEY, json.dumps({"count": 0}))
         if settlement is None:
@@ -1037,8 +1076,10 @@ def _finish_dealer_round(ctx: object, rid: object, settlement: object) -> None:
         count = _dealer_empty_count(ctx) + 1
         ctx.kv.set(_DEALER_EMPTY_KEY, json.dumps({"count": count}))
         ctx.log.info("十点半 #%s 空桌结束（无人报名），连续空桌 %d 次", rid, count)
+        empty = True
     ctx.kv.delete(_DEALER_ROUND_KEY)
     ctx.kv.delete(_DEALER_PLAYERS_SEEN_KEY)
+    return empty
 
 
 async def _settle_round(ctx: object, cfg: dict, rid: object, settlement: object) -> None:
@@ -1047,29 +1088,51 @@ async def _settle_round(ctx: object, cfg: dict, rid: object, settlement: object)
     v1.28.5：不再推送结算表格（此前重复推送根因是 V2 异步存储令去重失效，已由同步
     KV 外观层修复；用户明确要求结算不推送）。结算仍入账、记画像、写运行日志；本局
     有决策轨迹时交给 AI 评价生成心路历程（「AI 评价」分组独立开关）。
+
+    v1.31.9：按局号持久幂等——同一局只入账一次（lastResult 滞后一局时曾被每轮轮询
+    重复入账并把 last_round 回退，线上单局最多记了 6 次）；我方坐庄且无人报名的
+    空桌局不计入战绩局数；结算自身标了 self.role=dealer 时按庄家口径入账，不把我方
+    坐庄局误写成对手庄家画像。
     """
-    dealer_cards, observed_key = _pop_dealer_obs(ctx, rid)
     rid_no = _round_no(rid)
-    if rid_no >= 0 and rid_no == _round_no(ctx.kv.get(_DEALER_ROUND_KEY)):
-        _finish_dealer_round(ctx, rid, settlement)
-        raw_delta = settlement.get("dealerDelta") if isinstance(settlement, dict) else None
-        delta = _int_or(raw_delta)
+    if _already_settled(ctx, rid_no):
+        return  # 该局已入过账：重复送达直接跳过
+    dealer_cards, observed_key = _pop_dealer_obs(ctx, rid)
+    data = settlement if isinstance(settlement, dict) else {}
+    me = data.get("self") if isinstance(data.get("self"), dict) else {}
+    own_dealer = rid_no >= 0 and rid_no == _round_no(ctx.kv.get(_DEALER_ROUND_KEY))
+    empty_round = False
+    if own_dealer or me.get("role") == "dealer":
+        if own_dealer:
+            empty_round = _finish_dealer_round(ctx, rid, settlement)
+        else:
+            # 延迟送达或重载后 tenhalf:dealer_round 已清：按结算自带的 role 认庄家，
+            # 有参局玩家（results）才算成功参与。
+            empty_round = not (data.get("results") or [])
+        delta = _int_or(data.get("dealerDelta"))
+        if delta is None:
+            delta = _int_or(me.get("delta"))
         if delta is None:
             if settlement is not None:
                 ctx.log.warning("十点半 #%s 庄家结算缺少有效的 dealerDelta，不入账", rid)
             return
         opponent = "玩家"
-        me = settlement.get("self") if isinstance(settlement, dict) else None
-        result_text = str(me.get("text") or "") if isinstance(me, dict) else ""
+        result_text = str(me.get("text") or "")
     else:
-        settlement = settlement if isinstance(settlement, dict) else {}
-        _record_dealer(ctx, settlement, cards=dealer_cards, dealer_key=observed_key or "")
-        me = settlement.get("self") or {}
+        _record_dealer(ctx, data, cards=dealer_cards, dealer_key=observed_key or "")
         if not me:
             return  # 本局未参与：只记庄家画像
         delta = int(me.get("delta", 0) or 0)
-        opponent = str(settlement.get("dealerDisplayName") or settlement.get("dealer") or "").strip()
+        opponent = str(data.get("dealerDisplayName") or data.get("dealer") or "").strip()
         result_text = str(me.get("resultText") or "")
+    # 空桌 = 无人报名：庄家收支必为 0。有人参与但结算没带 results 时 delta 非 0，
+    # 仍按成功参与入账。
+    empty_table = empty_round and delta == 0
+    _mark_settled(ctx, rid_no)
+    if empty_table:
+        _pop_decision_log(ctx, rid)  # 空桌无对手，清掉暂存轨迹
+        ctx.log.info("十点半 #%s 空桌结算（无人报名），不计入战绩", rid)
+        return
     _update_stats(ctx, delta)
     ctx.log.info("十点半 #%s 结算 %+d 银元（%s）", rid, delta, result_text)
     steps = _pop_decision_log(ctx, rid)  # 消费暂存，避免堆积
@@ -1105,6 +1168,12 @@ async def _handle_settlement(ctx: object, cfg: dict, game: dict) -> None:
         marker = _LAST_DEALER_ROUND_KEY
         if rid_no == _round_no(seen) or rid_no < _round_no(ctx.kv.get(marker, "")):
             return
+    elif 0 <= rid_no <= max(
+        _round_no(seen), _round_no(ctx.kv.get(_LAST_DEALER_ROUND_KEY, ""))
+    ):
+        # 补扫可能已把标记推到更后的局号，滞后一局的 lastResult 不能把标记回退重记
+        # （线上曾因此每轮轮询把同一局重复入账，单局最多记了 6 次，v1.31.9）
+        return
     else:
         marker = _LAST_ROUND_KEY
     ctx.kv.set(marker, str(rid))
