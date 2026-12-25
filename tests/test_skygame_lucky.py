@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 import plugins_v2.skyGame.games.lucky as lucky
-from plugins_v2.skyGame.games import scratch
+from plugins_v2.skyGame.games import scratch, ticker
 from tests.test_skygame_tenhalf import _FakeClient, _FakeCtx
 
 # ── 时刻解析 ──
@@ -281,10 +281,10 @@ def test_start_registers_zero_arg_tick() -> None:
     ctx.config = {}
     lucky.start(ctx)
 
-    assert len(ctx.schedules) == 1
-    fn, kind, kwargs = ctx.schedules[0]
-    assert kind == "interval" and kwargs.get("seconds") == lucky._TICK_SECONDS
-    assert inspect.signature(fn).parameters == {}  # 平台零参调用
+    assert ctx.schedules == []  # v1.32.0：走 create_task 循环，不注册 schedule
+    assert [name for name, _ in ctx.tasks] == ["天空游戏幸运轮盘"]
+    assert ticker._specs["lucky"]["interval"] == lucky._TICK_SECONDS
+    assert inspect.signature(ticker._fns["lucky"]).parameters == {}  # 零参调用
 
 
 def test_start_skips_schedule_when_disabled() -> None:
@@ -294,3 +294,4 @@ def test_start_skips_schedule_when_disabled() -> None:
     lucky.start(ctx)
 
     assert ctx.schedules == []
+    assert ctx.tasks == []

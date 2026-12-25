@@ -32,7 +32,7 @@ import random
 import time
 from datetime import timedelta, timezone
 
-from . import drop_guard, hdsky_auth
+from . import drop_guard, hdsky_auth, ticker
 from .hdsky import HdskyClient, resolve_proxy
 
 _SCRATCH_PATH = "/api/portal/scratch"
@@ -482,13 +482,13 @@ async def fallback_tick(ctx: object) -> None:
 
 
 def start(ctx: object) -> None:
-    """注册兜底 tick（60 秒）；统计汇总由轮盘抽奖后统一推送。"""
+    """启动兜底轮询（60 秒，ctx.create_task 循环）；统计汇总由轮盘抽奖后统一推送。"""
     cfg = ctx.config
     if not _enabled(cfg):
         ctx.log.info("刮奖兜底未启用")
         return
-    if not callable(getattr(ctx, "schedule", None)):
-        ctx.log.warning("平台无 ctx.schedule，刮奖兜底不启动")
+    if not callable(getattr(ctx, "create_task", None)):
+        ctx.log.warning("平台无 ctx.create_task，刮奖兜底不启动")
         return
 
     async def _tick() -> None:
@@ -497,7 +497,7 @@ def start(ctx: object) -> None:
         except Exception as exc:  # noqa: BLE001 - 单轮异常不拖垮调度
             ctx.log.error("刮奖兜底 tick 异常: %r", exc)
 
-    ctx.schedule(_tick, "interval", seconds=_TICK_SECONDS, id="scratch_fallback")
+    ticker.start(ctx, "scratch", _tick, interval=_TICK_SECONDS, name="天空游戏刮奖兜底")
     ctx.log.info(
         "刮奖兜底已启动（每小时 %d 分起，游戏剩余 >0 就用门户刮刮乐刮到归零，每张刮完催一次 /info）",
         _fallback_minute(cfg),
@@ -505,4 +505,5 @@ def start(ctx: object) -> None:
 
 
 def stop(ctx: object) -> None:
-    """schedule 由平台在卸载时自动清理，无需额外动作。"""
+    """停止刮奖兜底轮询任务。"""
+    ticker.stop(ctx, "scratch")

@@ -13,7 +13,7 @@ import time
 
 import pytest
 
-from plugins_v2.skyGame.games import tenhalf
+from plugins_v2.skyGame.games import tenhalf, ticker
 from plugins_v2.skyGame.games.tenhalf import (
     _bust_prob,
     _catch_up_settlement,
@@ -133,10 +133,19 @@ class _FakeCtx:
         self.notifications: list[tuple[object, str]] = []
         self.tables: list[tuple[list[str], list[list[object]], dict[str, object]]] = []
         self.schedules: list[tuple[object, str, dict[str, object]]] = []
+        self.tasks: list[tuple[str, object]] = []
         self.config: dict[str, object] = {}
 
     def schedule(self, fn: object, mode: str, **kwargs: object) -> None:
         self.schedules.append((fn, mode, dict(kwargs)))
+
+    def create_task(self, coro: object, name: str = "") -> object:
+        """ticker 的后台循环走 ctx.create_task（不注册 ctx.schedule，不计平台活跃度）。"""
+        self.tasks.append((name, coro))
+        close = getattr(coro, "close", None)
+        if callable(close):
+            close()  # 不真跑无限循环，避免 coroutine never awaited 警告
+        return _FakeTask()
 
     async def notify(self, message: object, *args: object, **kwargs: object) -> None:
         self.notifications.append((message, str(kwargs.get("level", "info"))))
@@ -151,6 +160,16 @@ class _FakeCtx:
         self.tables.append((list(headers), [list(row) for row in rows], dict(kwargs)))
         table = ("table", list(headers), [list(row) for row in rows])
         self.notifications.append((table, str(kwargs.get("level", "info"))))
+
+
+class _FakeTask:
+    """ctx.create_task 返回的任务桩：已结束，cancel 无副作用。"""
+
+    def done(self) -> bool:
+        return True
+
+    def cancel(self) -> None:
+        pass
 
 
 class _FakeAI:
@@ -196,15 +215,14 @@ _FAIL = {"ok": True, "result": {"ok": False, "message": "银元不足"}}
 
 
 def test_start_registers_zero_arg_tick() -> None:
-    """平台对 ctx.schedule 回调是零参调用；带参签名会每轮 TypeError 并触发调度降级（v1.17.1）。"""
+    """轮询走 ctx.create_task 循环（v1.32.0：不用 ctx.schedule，平台活跃度按 tick 计次）；回调零参。"""
     ctx = _FakeCtx()
     ctx.config = {"tenhalf_poll_interval": 5}
     start(ctx)
-    assert len(ctx.schedules) == 1
-    fn, mode, kwargs = ctx.schedules[0]
-    assert mode == "interval"
-    assert kwargs.get("id") == "tenhalf_poll"
-    assert kwargs.get("seconds") == 5
+    assert ctx.schedules == []  # 不再注册 schedule
+    assert [name for name, _ in ctx.tasks] == ["天空游戏十点半"]
+    assert ticker._specs["tenhalf"]["interval"] == 5
+    fn = ticker._fns["tenhalf"]
     assert len(inspect.signature(fn).parameters) == 0
     asyncio.run(fn())  # 未启用时零参调用直接返回，不抛异常
 

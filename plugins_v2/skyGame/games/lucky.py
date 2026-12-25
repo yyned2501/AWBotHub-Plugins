@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import datetime
 
-from . import ai_review, daily_report, hdsky_auth
+from . import ai_review, daily_report, hdsky_auth, ticker
 from .hdsky import HdskyClient, request_key, resolve_proxy
 
 _KV_LAST_DRAW_DATE = "lucky:last_draw_date"
@@ -96,7 +96,7 @@ async def _lucky_tick(ctx: object) -> None:
 
 
 def start(ctx: object) -> None:
-    """注册每日免费抽奖检查调度（60s 一次，幂等由 kv 日期保证）。"""
+    """启动每日免费抽奖检查循环（60s 一次，幂等由 kv 日期保证）。"""
     cfg = ctx.config
     if not bool(cfg.get("lucky_enabled", True)):
         ctx.log.info("幸运轮盘免费抽奖未启用")
@@ -108,7 +108,7 @@ def start(ctx: object) -> None:
         except Exception as e:
             ctx.log.error("幸运轮盘 tick 异常: %r", e)
 
-    ctx.schedule(_tick, "interval", seconds=_TICK_SECONDS, id="lucky_tick")
+    ticker.start(ctx, "lucky", _tick, interval=_TICK_SECONDS, name="天空游戏幸运轮盘")
     ctx.log.info(
         "幸运轮盘免费抽奖已启动（每天 %s 后抽掉当日免费次数）",
         str(cfg.get("lucky_draw_time", _DEFAULT_DRAW_TIME) or _DEFAULT_DRAW_TIME),
@@ -116,4 +116,5 @@ def start(ctx: object) -> None:
 
 
 def stop(ctx: object) -> None:
-    """schedule 由平台在卸载时自动清理，无需额外动作。"""
+    """停止幸运轮盘检查循环。"""
+    ticker.stop(ctx, "lucky")

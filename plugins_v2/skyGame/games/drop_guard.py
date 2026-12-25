@@ -27,6 +27,8 @@ from __future__ import annotations
 import re
 import time
 
+from . import ticker
+
 # /info 回复里的配额行，格式演进过三代，全部兼容：
 #   2026-08-19：当前时段剩余掉落: 聊天 3 · 游戏 0        —— 拆分聊天/游戏，只认「游戏」
 #   2026-12-02：当前时段剩余掉落: 共享 1 / 4 次（聊天和游戏） —— 合并成共享池，斜杠前是剩余、后是上限
@@ -301,9 +303,17 @@ def start(ctx: object) -> None:
             await _alert(ctx, "tick_error", "掉落守卫 tick 异常，请检查插件错误日志")
 
     minutes = _guard_interval_minutes(ctx)
-    ctx.schedule(_tick, "cron", minute=f"*/{minutes}", id="drop_guard_tick")
-    ctx.log.info("掉落守卫已启动（cron 每 %d 分整点对齐发 /info，监听 bot=%s）", minutes, bot_ids)
+    ticker.start(
+        ctx,
+        "drop_guard",
+        _tick,
+        interval=minutes * 60,
+        align_minutes=minutes,
+        name="天空游戏掉落守卫",
+    )
+    ctx.log.info("掉落守卫已启动（每 %d 分整点对齐发 /info，监听 bot=%s）", minutes, bot_ids)
 
 
 def stop(ctx: object) -> None:
-    """schedule 与 handler 由平台在卸载时自动清理，无需额外动作。"""
+    """停止掉落守卫轮询任务（handler 由平台在卸载时自动清理）。"""
+    ticker.stop(ctx, "drop_guard")

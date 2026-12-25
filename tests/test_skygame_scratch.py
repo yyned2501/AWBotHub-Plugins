@@ -18,7 +18,9 @@ import pytest
 
 import plugins_v2.skyGame.games.drop_guard as dg
 import plugins_v2.skyGame.games.scratch as sc
+from plugins_v2.skyGame.games import ticker
 from tests.test_skygame_drop_guard import _FakeKV, _FakeLog
+from tests.test_skygame_tenhalf import _FakeTask
 
 
 def _card(opened: int = 0, prizes: list[int] | None = None, status: str = "open", card_id: int = 3390) -> dict:
@@ -80,9 +82,17 @@ class _ScratchCtx:
         self.data_dir = data_dir
         self.notifications: list[tuple[str, dict]] = []
         self.schedules: list[tuple[object, str, dict]] = []
+        self.tasks: list[tuple[str, object]] = []
 
     def schedule(self, fn: object, mode: str, **kwargs: object) -> None:
         self.schedules.append((fn, mode, dict(kwargs)))
+
+    def create_task(self, coro: object, name: str = "") -> object:
+        self.tasks.append((name, coro))
+        close = getattr(coro, "close", None)
+        if callable(close):
+            close()
+        return _FakeTask()
 
     async def notify(self, message: str, *args: object, **kwargs: object) -> None:
         self.notifications.append((message, dict(kwargs)))
@@ -466,10 +476,10 @@ def test_start_registers_zero_arg_ticks() -> None:
     ctx.config = {"scratch_enabled": True, "scratch_fallback_minute": 50}
     sc.start(ctx)
 
-    assert len(ctx.schedules) == 1
-    tick = next(item for item in ctx.schedules if item[2].get("id") == "scratch_fallback")
-    assert tick[1] == "interval" and tick[2]["seconds"] == sc._TICK_SECONDS
-    assert len(inspect.signature(tick[0]).parameters) == 0  # 平台零参调用
+    assert ctx.schedules == []  # v1.32.0：走 create_task 循环，不注册 schedule
+    assert [name for name, _ in ctx.tasks] == ["天空游戏刮奖兜底"]
+    assert ticker._specs["scratch"]["interval"] == sc._TICK_SECONDS
+    assert len(inspect.signature(ticker._fns["scratch"]).parameters) == 0  # 零参调用
 
 
 def test_start_skips_everything_when_disabled() -> None:
@@ -477,10 +487,11 @@ def test_start_skips_everything_when_disabled() -> None:
     ctx.config = {"scratch_enabled": False}
     sc.start(ctx)
     assert ctx.schedules == []
+    assert ctx.tasks == []
 
 
 def test_start_omits_report_schedule_when_stats_disabled() -> None:
     ctx = _ScratchCtx()
     ctx.config = {"scratch_enabled": True, "scratch_stats_enabled": False}
     sc.start(ctx)
-    assert [item[2].get("id") for item in ctx.schedules] == ["scratch_fallback"]
+    assert [name for name, _ in ctx.tasks] == ["天空游戏刮奖兜底"]

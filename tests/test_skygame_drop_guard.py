@@ -15,8 +15,9 @@ from types import SimpleNamespace
 import pytest
 
 import plugins_v2.skyGame.games.drop_guard as dg
+from plugins_v2.skyGame.games import ticker
 from plugins_v2.skyGame.games.tenhalf import _once
-from tests.test_skygame_tenhalf import _OK, _FakeClient, _FakeCtx, _game, _last_result
+from tests.test_skygame_tenhalf import _OK, _FakeClient, _FakeCtx, _FakeTask, _game, _last_result
 
 
 class _FakeKV:
@@ -70,9 +71,17 @@ class _GuardCtx:
         self.notifications: list[str] = []
         self.notification_options: list[dict[str, object]] = []
         self.schedules: list[tuple[object, str, dict[str, object]]] = []
+        self.tasks: list[tuple[str, object]] = []
 
     def schedule(self, fn: object, mode: str, **kwargs: object) -> None:
         self.schedules.append((fn, mode, dict(kwargs)))
+
+    def create_task(self, coro: object, name: str = "") -> object:
+        self.tasks.append((name, coro))
+        close = getattr(coro, "close", None)
+        if callable(close):
+            close()
+        return _FakeTask()
 
     async def notify(self, message: str, *args: object, **kwargs: object) -> None:
         self.notifications.append(message)
@@ -347,7 +356,7 @@ async def test_private_parse_failure_and_tick_error_alerts_are_independent(
         raise RuntimeError("调度失败")
 
     monkeypatch.setattr(dg, "_guard_tick", fake_tick)
-    tick = ctx.schedules[0][0]
+    tick = ticker._fns["drop_guard"]
     await tick()
     await tick()
     assert len(ctx.notifications) == 2
@@ -409,15 +418,17 @@ def test_start_registers_handler_and_zero_arg_tick() -> None:
     dg.start(ctx)
 
     assert len(registered) == 1
-    assert len(ctx.schedules) == 1
-    fn, mode, kwargs = ctx.schedules[0]
-    assert mode == "cron" and kwargs.get("id") == "drop_guard_tick"
-    assert kwargs.get("minute") == "*/10"  # drop_guard_interval 默认 10 → cron */10 整点对齐
+    assert ctx.schedules == []  # v1.32.0：走 create_task 循环，不注册 schedule
+    assert [name for name, _ in ctx.tasks] == ["天空游戏掉落守卫"]
+    spec = ticker._specs["drop_guard"]
+    assert spec["align_minutes"] == 10  # drop_guard_interval 默认 10 → 整 10 分对齐
+    assert spec["interval"] == 600
+    fn = ticker._fns["drop_guard"]
     assert len(inspect.signature(fn).parameters) == 0
 
 
 def test_start_cron_minute_follows_interval() -> None:
-    """cron 表达式由 drop_guard_interval 生成，并 clamp 到 [5, 60]。"""
+    """对齐间隔由 drop_guard_interval 生成，并 clamp 到 [5, 60]。"""
 
     class _Filters:
         private = _F()
@@ -433,12 +444,12 @@ def test_start_cron_minute_follows_interval() -> None:
         ctx.filters = _Filters  # type: ignore[attr-defined]
         ctx.on_message = lambda *a, **kw: (lambda fn: fn)  # type: ignore[attr-defined]
         dg.start(ctx)
-        return ctx.schedules[0][2].get("minute")
+        return ticker._specs["drop_guard"]["align_minutes"]
 
-    assert _minute_for(30) == "*/30"
-    assert _minute_for(2) == "*/5"  # 低于下限 clamp 到 5
-    assert _minute_for(999) == "*/60"  # 高于上限 clamp 到 60
-    assert _minute_for(None) == "*/10"  # 缺省回退 10
+    assert _minute_for(30) == 30
+    assert _minute_for(2) == 5  # 低于下限 clamp 到 5
+    assert _minute_for(999) == 60  # 高于上限 clamp 到 60
+    assert _minute_for(None) == 10  # 缺省回退 10
 
 
 # ── 集成：十点半报名被掉落配额拦截 ──

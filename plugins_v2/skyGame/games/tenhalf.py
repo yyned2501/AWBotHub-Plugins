@@ -72,7 +72,7 @@ import math
 import re
 from time import time
 
-from . import ai_review, drop_guard, hdsky_auth
+from . import ai_review, drop_guard, hdsky_auth, ticker
 from .hdsky import HdskyClient, request_key, resolve_proxy
 
 _TARGET = 10.5
@@ -1623,20 +1623,17 @@ async def _once(ctx: object, cfg: dict, client: HdskyClient) -> None:
 
 
 def start(ctx: object) -> None:
-    """注册十点半轮询调度。间隔取启动时配置，改动后重载生效。
+    """启动十点半轮询（ctx.create_task 循环）。
 
-    平台对 ctx.schedule 回调是**零参调用**（参考 skyDropAnswer/trigger.py），
-    ctx 经闭包捕获；带参签名会每 5 秒 TypeError 一次并触发调度降级。
+    间隔取启动时配置，改动后重载生效。v1.32.0：从 ctx.schedule 改为
+    ctx.create_task——平台活跃度按 schedule 每次回调计 1 次，5 秒轮询一天会被
+    记 2 万次；养马/炸金花本就用 create_task 循环，这里统一。
     """
     cfg = ctx.config
     interval = float(cfg.get("tenhalf_poll_interval", 5) or 5)
 
     async def _tick() -> None:
-        """单次调度 tick：未启用直接返回；启用则开客户端跑一轮（有限工作）。
-
-        常驻轮询走 ctx.schedule（平台统一治理：停用/重载自动取消跟踪），
-        不用裸 asyncio.create_task 无限循环——SPEC 硬规则，也避免重载后残留双份轮询。
-        """
+        """单次轮询：未启用直接返回；启用则开客户端跑一轮（有限工作）。"""
         cfg = ctx.config
         if not cfg.get("tenhalf_enabled", False):
             return
@@ -1658,10 +1655,11 @@ def start(ctx: object) -> None:
             if cfg.get("tenhalf_notify", True):
                 await _safe_notify(ctx, f"🎲 十点半轮询异常: {e}", level="warning")
 
-    ctx.schedule(_tick, "interval", seconds=interval, id="tenhalf_poll")
+    ticker.start(ctx, "tenhalf", _tick, interval=interval, name="天空游戏十点半")
     ctx.log.info("十点半已启动（每 %.0f 秒轮询）", interval)
 
 
 def stop(ctx: object) -> None:
-    """停止十点半：ctx.schedule 注册的调度由平台自动清理。"""
+    """停止十点半轮询任务。"""
+    ticker.stop(ctx, "tenhalf")
     ctx.log.info("十点半已停止")

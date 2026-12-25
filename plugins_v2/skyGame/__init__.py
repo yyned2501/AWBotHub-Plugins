@@ -1,5 +1,5 @@
 # =============================================================================
-# AWBotHub 插件：天空游戏 (skyGame) v1.31.9
+# AWBotHub 插件：天空游戏 (skyGame) v1.32.0
 #
 # 天空系列游戏的统一入口：Vue 配置界面左侧按游戏分组，各游戏逻辑拆到
 # games/ 子模块，互不干扰。当前收录：
@@ -34,7 +34,7 @@ from .games import hdsky_auth, kv_facade
 __plugin__ = {
     "name": "天空游戏",
     "id": "skyGame",
-    "version": "1.31.9",
+    "version": "1.32.0",
     "author": "Yy",
     "description": "天空系列游戏统一入口：炸金花/养马/十点半自动参与、幸运轮盘免费抽奖、刮刮乐掉落兜底。",
     "icon": "https://raw.githubusercontent.com/yyned2501/AWBotHub-Plugins/main/icons/skyGame.svg",
@@ -722,6 +722,9 @@ __plugin__ = {
         },
     },
     "changelog": (
+        "v1.32.0 轮询改 ctx.create_task 循环（games/ticker.py 统一）：平台活跃度按"
+        "ctx.schedule 每次回调计 1 次，十点半 5 秒轮询一天被记 2 万次；改后与养马/炸金花"
+        "一致，轮询不再计入活跃度（十点半/刮奖兜底/幸运轮盘/掉落守卫四处）。\n"
         "v1.31.9 十点半统计按成功参与计局：同一局持久幂等只入账一次"
         "（lastResult 滞后时曾被每轮轮询重复入账），我方坐庄空桌（无人报名）不计入战绩局数，"
         "结算标了 self.role=dealer 时不再写成对手庄家画像。\n"
