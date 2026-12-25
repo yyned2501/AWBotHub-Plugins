@@ -10,13 +10,17 @@ from .core import teardown as _core_teardown
 __plugin__ = {
     "name": "Muse 自动签到",
     "id": "muse_checkin",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "author": "Yy",
     "description": "定时私聊 @MusePromoteBot 发 /start，自动点击主菜单「📅 每日签到」按钮并解析结果。",
     "changelog": (
         "v1.0.0 更新：\n"
         "- 新增 Muse 自动签到：定时私聊 @MusePromoteBot 发 /start，"
-        "自动点击主菜单「📅 每日签到」按钮并解析结果"
+        "自动点击主菜单「📅 每日签到」按钮并解析结果\n"
+        "v1.0.1 更新：\n"
+        "- 同时监听消息编辑事件（点签到后 bot 原地改写该消息），修复结果丢失导致超时\n"
+        "- 菜单阶段容忍机器人直接回「今天已经签到过了」\n"
+        "- 数值配置容错与每档 cron 独立回调"
     ),
     "icon": "https://raw.githubusercontent.com/yyned2501/AWBotHub-Plugins/main/icons/muse_checkin.svg",
     "tags": ["自动签到", "Muse", "Telegram 机器人", "定时任务"],

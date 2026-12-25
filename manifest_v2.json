@@ -75,7 +75,7 @@
     },
     "muse_checkin": {
       "name": "Muse 自动签到",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "author": "Yy",
       "description": "定时私聊 @MusePromoteBot 发 /start，自动点击主菜单「📅 每日签到」按钮并解析结果。",
       "icon": "https://raw.githubusercontent.com/yyned2501/AWBotHub-Plugins/main/icons/muse_checkin.svg",

@@ -47,6 +47,8 @@ def _muse_result(text: str, buttons: list[list[str]], phase: str) -> dict[str, A
     if phase == "await_menu":
         if "请先加入" in text or any("我已加入" in button for button in flat):
             return {"ok": False, "message": "需先加入官方社群（@MusePromote1 / @MusePromote2）", "level": "error"}
+        if "今天已经签到过了" in text:
+            return {"ok": True, "message": text, "level": "warning"}
         return None
     if phase != "await_result":
         return None
@@ -198,6 +200,14 @@ async def setup(ctx: Any) -> None:
 
     @ctx.on_message()
     async def _on_muse_message(*args: Any, **kwargs: Any) -> None:
+        await _muse_handle(args, kwargs)
+
+    # 实测：点击「每日签到」后 bot 原地编辑该消息，必须同时监听编辑事件才能拿到结果。
+    @ctx.on_edited_message()
+    async def _on_muse_edited(*args: Any, **kwargs: Any) -> None:
+        await _muse_handle(args, kwargs)
+
+    async def _muse_handle(args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
         message = _muse_message(ctx, args, kwargs)
         if message is None or _run_lock is None:
             return

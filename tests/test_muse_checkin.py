@@ -37,6 +37,7 @@ class FakeCtx:
         self.kv = FakeKV()
         self.log = logging.getLogger("test_muse")
         self.handlers: list[Callable[..., Any]] = []
+        self.edited_handlers: list[Callable[..., Any]] = []
         self.actions: dict[str, Callable[..., Any]] = {}
         self.crons: list[tuple[str, Callable[..., Any], dict[str, int]]] = []
         self.tasks: list[asyncio.Task[Any]] = []
@@ -51,6 +52,13 @@ class FakeCtx:
     def on_message(self) -> Callable[..., Any]:
         def register(fn: Callable[..., Any]) -> Callable[..., Any]:
             self.handlers.append(fn)
+            return fn
+
+        return register
+
+    def on_edited_message(self) -> Callable[..., Any]:
+        def register(fn: Callable[..., Any]) -> Callable[..., Any]:
+            self.edited_handlers.append(fn)
             return fn
 
         return register
@@ -438,7 +446,7 @@ def test_muse_manifest_metadata_literal_and_icon() -> None:
     meta = plugin.__plugin__
     for key in ("name", "version", "author", "description", "icon", "tags", "scope", "plugin_api_version"):
         assert entry[key] == meta[key]
-    assert meta["id"] == "muse_checkin" and meta["scope"] == "user" and meta["version"] == "1.0.0"
+    assert meta["id"] == "muse_checkin" and meta["scope"] == "user" and meta["version"] == "1.0.1"
     assert meta["default_enabled"] is False and not meta.get("requirements")
     assert "render_mode" not in meta
     schema = meta["config_schema"]
@@ -464,3 +472,27 @@ async def test_muse_bad_numeric_config_falls_back() -> None:
     assert len({id(tick) for _, tick, _ in ctx.crons}) == len(ctx.crons)
     assert core._muse_number("abc", 45, 0, 600) == 45
     await plugin.teardown(ctx)
+
+
+async def test_muse_result_via_edited_message(muse_ctx: Any) -> None:
+    """实测：点击每日签到后 bot 原地编辑消息，编辑事件必须能收尾。"""
+    core, ctx = muse_ctx
+    await core._start_checkin(ctx, "定时")
+    menu = FakeMessage("👋 欢迎使用 MusePromote 助力机器人", [["📅 每日签到"]])
+    await ctx.handlers[0](SimpleNamespace(message=menu, is_private=True))
+    assert menu.clicks == [(0, 0)]
+    edited = FakeMessage("今天已经签到过了，明天再来吧 📅", [["🔙 主菜单"]])
+    await ctx.edited_handlers[0](SimpleNamespace(message=edited, is_private=True))
+    assert ctx.kv.data["state"] == {}
+    assert ctx.kv.data["done"]["date"] == core.datetime.now().strftime("%Y-%m-%d")
+    assert "今天已经签到过了" in ctx.config["last_result"]
+
+
+async def test_muse_already_text_in_await_menu(muse_ctx: Any) -> None:
+    """/start 直接回「今天已经签到过了」时也要记当日完成，不能等超时。"""
+    core, ctx = muse_ctx
+    await core._start_checkin(ctx, "定时")
+    msg = FakeMessage("今天已经签到过了，明天再来吧 📅", [["🔙 主菜单"]])
+    await ctx.handlers[0](SimpleNamespace(message=msg, is_private=True))
+    assert ctx.kv.data["state"] == {}
+    assert ctx.kv.data["done"]["date"] == core.datetime.now().strftime("%Y-%m-%d")
