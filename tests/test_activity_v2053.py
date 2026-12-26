@@ -185,8 +185,129 @@ async def test_tenhalf_duplicate_action_does_not_report() -> None:
     game = {"roundId": 12}
     await tenhalf._submit_action(ctx, client, game, "stand", "测试", 8.0)
     await tenhalf._submit_action(ctx, client, game, "stand", "测试", 8.0)
-    ctx.record_activity.assert_called_once_with(success=True)
+    ctx.record_activity.assert_not_called()
     client.post.assert_awaited_once()
+
+
+@pytest.mark.parametrize("outcome", [True, False, "error"])
+async def test_portal_action_can_disable_activity_reporting(outcome: bool | str) -> None:
+    from plugins_v2.skyGame.games.hdsky import _business_post
+
+    ctx = SimpleNamespace(record_activity=Mock())
+    error = RuntimeError("network")
+    client = SimpleNamespace(post=AsyncMock(return_value={"ok": outcome}))
+    if outcome == "error":
+        client.post.side_effect = error
+        with pytest.raises(RuntimeError) as raised:
+            await _business_post(ctx, client, "/api/portal/tenhalf/action", {}, report_activity=False)
+        assert raised.value is error
+    else:
+        result = await _business_post(ctx, client, "/api/portal/tenhalf/action", {}, report_activity=False)
+        assert result == {"ok": outcome}
+    client.post.assert_awaited_once_with("/api/portal/tenhalf/action", {})
+    ctx.record_activity.assert_not_called()
+
+
+@pytest.mark.parametrize("source", ["settlement", "history"])
+@pytest.mark.parametrize("role", ["player", "dealer"])
+@pytest.mark.parametrize("delta", [198, -100, 0])
+async def test_tenhalf_settlement_reports_once(source: str, role: str, delta: int) -> None:
+    from plugins_v2.skyGame.games import tenhalf
+    from tests.test_skygame_tenhalf import _FakeCtx, _last_result
+
+    ctx = _FakeCtx()
+    ctx.record_activity = Mock()
+    last = _last_result(rid=777)
+    settlement = last["settlement"]
+    settlement["self"]["delta"] = delta
+    if role == "dealer":
+        settlement["self"]["role"] = "dealer"
+        settlement["dealerDelta"] = delta
+        settlement["results"] = [{"delta": -delta}]
+    if source == "history":
+        ctx.kv.set(tenhalf._DEALER_ROUND_KEY if role == "dealer" else tenhalf._JOINED_ROUND_KEY, "777")
+        await tenhalf._catch_up_settlement(ctx, {}, {"active": False, "history": [last]}, as_dealer=role == "dealer")
+    else:
+        await tenhalf._settle_round(ctx, {}, 777, settlement)
+    ctx.record_activity.assert_called_once_with()
+    # 直接重复、lastResult 与 history 补扫共享持久幂等，不依赖轮询内的去重变量。
+    await tenhalf._settle_round(ctx, {}, 777, settlement)
+    await tenhalf._handle_settlement(ctx, {}, {"lastResult": last})
+    ctx.kv.set(tenhalf._JOINED_ROUND_KEY, "777")
+    ctx.kv.delete(tenhalf._LAST_ROUND_KEY)
+    await tenhalf._catch_up_settlement(ctx, {}, {"active": False, "history": [last]})
+    ctx.record_activity.assert_called_once_with()
+    assert tenhalf._load_json(ctx.kv, tenhalf._STATS_KEY)["total"]["rounds"] == 1
+
+
+@pytest.mark.parametrize("role", ["empty_dealer", "spectator"])
+async def test_tenhalf_nonparticipating_settlement_does_not_report(role: str) -> None:
+    from plugins_v2.skyGame.games import tenhalf
+    from tests.test_skygame_tenhalf import _FakeCtx, _last_result
+
+    ctx = _FakeCtx()
+    ctx.record_activity = Mock()
+    settlement = _last_result(delta=0)["settlement"]
+    if role == "empty_dealer":
+        settlement["self"] = {"role": "dealer", "delta": 0}
+        settlement["dealerDelta"] = 0
+    await tenhalf._settle_round(ctx, {}, 777, settlement)
+    await tenhalf._settle_round(ctx, {}, 777, settlement)
+    ctx.record_activity.assert_not_called()
+    assert tenhalf._load_json(ctx.kv, tenhalf._STATS_KEY).get("total", {}).get("rounds", 0) == 0
+
+
+@pytest.mark.parametrize("joined", [True, False])
+@pytest.mark.parametrize("delta", [500, -100, 0, None])
+async def test_zjh_settlement_activity_is_persistent_and_participation_only(
+    joined: bool, delta: int | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib
+
+    from tests.test_skygame_zhajinhua import _FakeHdsky, _FakeKV, _PollCtx
+
+    zjh = importlib.import_module("plugins_v2.skyGame.games.zhajinhua.zhajinhua")
+    kv = _FakeKV()
+    ctx = _PollCtx(kv, {"auth_auto_renew": False, "zjh_profile_enabled": False})
+    ctx.record_activity = Mock()
+    ctx.log = Mock()
+    playing = {"game": {"roundId": 12, "self": {"joined": joined}, "players": [], "actions": []}}
+    settled = {"game": {"lastResult": {"roundId": 12, "selfDelta": delta}}}
+    monkeypatch.setattr(zjh, "HdskyClient", lambda **kwargs: _FakeHdsky([playing, settled, settled]))
+    monkeypatch.setattr(zjh, "get_store", Mock())
+    monkeypatch.setattr(zjh.ai_review, "review", AsyncMock())
+    monkeypatch.setattr(zjh, "_notify_game_result", AsyncMock())
+    expected = int(joined and delta is not None)
+    # 第二个生成器相当于重载：清空进程内局号，但复用持久 KV，再送同一 lastResult。
+    for _ in range(2):
+        rounds = zjh._poll_rounds(ctx)
+        try:
+            for _ in range(3):
+                assert await anext(rounds) == 2.0
+        finally:
+            await rounds.aclose()
+        assert ctx.record_activity.call_count == expected
+        assert zjh._notify_game_result.await_count == expected
+    if expected:
+        ctx.record_activity.assert_called_once_with()
+        assert kv.get("zjh:stats")["games"] == 1
+    else:
+        ctx.record_activity.assert_not_called()
+        assert kv.get("zjh:stats") is None
+    ctx.log.error.assert_not_called()
+
+
+async def test_zjh_fold_action_does_not_report() -> None:
+    import importlib
+
+    from tests.test_skygame_zhajinhua import _RoundTracker
+
+    zjh = importlib.import_module("plugins_v2.skyGame.games.zhajinhua.zhajinhua")
+    ctx = SimpleNamespace(record_activity=Mock(), log=Mock())
+    client = SimpleNamespace(post=AsyncMock(return_value={"ok": True}))
+    assert await zjh._confirm_fold(ctx, client, {"zjh_notify_hand": False}, _RoundTracker()) is True
+    client.post.assert_awaited_once_with("/api/portal/zhajinhua/action", {"action": "fold"})
+    ctx.record_activity.assert_not_called()
 
 
 async def test_horse_no_profile_does_not_report() -> None:

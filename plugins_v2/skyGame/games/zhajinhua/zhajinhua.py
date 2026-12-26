@@ -181,7 +181,9 @@ async def _request_fold(
     tracker: _RoundTracker,
 ) -> bool:
     """请求弃牌；需要双击时延后通知，确认完成后只通知一次。"""
-    result = await _business_post(ctx, client, "/api/portal/zhajinhua/action", {"action": "fold"})
+    result = await _business_post(
+        ctx, client, "/api/portal/zhajinhua/action", {"action": "fold"}, report_activity=False
+    )
     if not result.get("ok"):
         ctx.log.warning("弃牌请求失败: %s", result.get("error"))
         return False
@@ -211,7 +213,9 @@ async def _request_blind_fold(
     蒙牌弃牌通知存入 `tracker.pending_fold`，由 `_confirm_fold` 确认后推送。
     返回 True 表示弃牌已提交且正在等待确认（调用方置 fold_pending）。
     """
-    result = await _business_post(ctx, client, "/api/portal/zhajinhua/action", {"action": "fold"})
+    result = await _business_post(
+        ctx, client, "/api/portal/zhajinhua/action", {"action": "fold"}, report_activity=False
+    )
     if not result.get("ok"):
         ctx.log.warning("蒙牌弃牌请求失败: %s", result.get("error"))
         return False
@@ -246,7 +250,9 @@ async def _confirm_fold(
     失败时保留 `tracker.pending_fold`，由调用方按重试计数决定是否继续；
     成功或放弃时才清空，避免门户持续拒绝时每轮无限重发。
     """
-    result = await _business_post(ctx, client, "/api/portal/zhajinhua/action", {"action": "fold"})
+    result = await _business_post(
+        ctx, client, "/api/portal/zhajinhua/action", {"action": "fold"}, report_activity=False
+    )
     if not result.get("ok"):
         ctx.log.warning("确认弃牌失败: %s", result.get("error"))
         return False
@@ -329,7 +335,9 @@ async def _act_on_hand(
     if action in {"call", "raise", "open", "showdown"}:
         _record_self_threshold(game, tracker, "continue", ctx.log)
     ctx.log.info("执行动作[%s]：%s；服务端可用动作=%s", action, reason, actions)
-    result = await _business_post(ctx, client, "/api/portal/zhajinhua/action", {"action": action})
+    result = await _business_post(
+        ctx, client, "/api/portal/zhajinhua/action", {"action": action}, report_activity=False
+    )
     if not result.get("ok"):
         ctx.log.warning(
             "动作[%s]请求失败: %s；牌桌=%s phase=%r self=%s actions=%s",
@@ -582,6 +590,8 @@ async def _poll_rounds(ctx: object) -> AsyncIterator[float]:
                         # record 内部按 roundId 持久去重：重载后同一 lastResult 再次送达
                         # 时返回 None，不再重复入账也不重复推送
                         if last_delta is not None:
+                            if hasattr(ctx, "record_activity"):
+                                ctx.record_activity()
                             await _notify_game_result(
                                 ctx, cfg, game_data, last_round_hand, last_round_hand_type, last_delta
                             )
@@ -646,7 +656,7 @@ async def _poll_rounds(ctx: object) -> AsyncIterator[float]:
                         ctx.log.debug("掉落配额已满，跳过炸金花牌桌 #%s 加入", rid)
                     else:
                         ctx.log.info("加入牌桌 #%s...", rid)
-                        r = await _business_post(ctx, client, "/api/portal/zhajinhua/join", {})
+                        r = await _business_post(ctx, client, "/api/portal/zhajinhua/join", {}, report_activity=False)
                         if r.get("ok"):
                             ctx.log.info("加入成功！")
                             if cfg.get("zjh_notify_join", True):
@@ -783,7 +793,11 @@ async def _poll_rounds(ctx: object) -> AsyncIterator[float]:
                                 )
                             else:
                                 r = await _business_post(
-                                    ctx, client, "/api/portal/zhajinhua/action", {"action": blind_action}
+                                    ctx,
+                                    client,
+                                    "/api/portal/zhajinhua/action",
+                                    {"action": blind_action},
+                                    report_activity=False,
                                 )
                                 if r.get("ok"):
                                     tracker.last_terminal_action = blind_action
@@ -807,7 +821,9 @@ async def _poll_rounds(ctx: object) -> AsyncIterator[float]:
                                         )
                                     )
                         elif blind_action == "call":
-                            r = await _business_post(ctx, client, "/api/portal/zhajinhua/action", {"action": "call"})
+                            r = await _business_post(
+                                ctx, client, "/api/portal/zhajinhua/action", {"action": "call"}, report_activity=False
+                            )
                             if not r.get("ok"):
                                 ctx.log.warning("盲跟请求失败: %s, 重置CSRF", r.get("error"))
                                 client.reset_csrf()
@@ -846,7 +862,9 @@ async def _poll_rounds(ctx: object) -> AsyncIterator[float]:
                                     )
                                 )
                             _record_self_threshold(g, tracker, "peek", ctx.log)
-                            r = await _business_post(ctx, client, "/api/portal/zhajinhua/action", {"action": "peek"})
+                            r = await _business_post(
+                                ctx, client, "/api/portal/zhajinhua/action", {"action": "peek"}, report_activity=False
+                            )
                             if r.get("ok"):
                                 peek_game = r.get("game")
                                 if isinstance(peek_game, dict):

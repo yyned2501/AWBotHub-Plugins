@@ -354,17 +354,19 @@ class HdskyClient:
         return await self._request("POST", path, body)
 
 
-async def _business_post(ctx: object, client: HdskyClient, path: str, body: dict) -> dict:
-    """提交一次业务动作，在客户端内部重试结束后上报最终结果（不含查询）。"""
+async def _business_post(
+    ctx: object, client: HdskyClient, path: str, body: dict, *, report_activity: bool = True
+) -> dict:
+    """提交业务动作，可关闭逐动作上报，改由调用方在结算入账时统计。"""
     try:
         payload = await client.post(path, body)
     except Exception:
-        if hasattr(ctx, "record_activity"):
+        if report_activity and hasattr(ctx, "record_activity"):
             ctx.record_activity(success=False)
         raise
     result = payload.get("result")
     result = result if isinstance(result, dict) else {}
     success = bool("_error" not in payload and payload.get("ok", True) and result.get("ok", payload.get("ok", False)))
-    if hasattr(ctx, "record_activity"):
+    if report_activity and hasattr(ctx, "record_activity"):
         ctx.record_activity(success=success)
     return payload

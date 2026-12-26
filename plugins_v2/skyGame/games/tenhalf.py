@@ -1134,6 +1134,8 @@ async def _settle_round(ctx: object, cfg: dict, rid: object, settlement: object)
         ctx.log.info("十点半 #%s 空桌结算（无人报名），不计入战绩", rid)
         return
     _update_stats(ctx, delta)
+    if hasattr(ctx, "record_activity"):
+        ctx.record_activity()
     ctx.log.info("十点半 #%s 结算 %+d 银元（%s）", rid, delta, result_text)
     steps = _pop_decision_log(ctx, rid)  # 消费暂存，避免堆积
     if steps:
@@ -1258,7 +1260,11 @@ async def _try_join(ctx: object, cfg: dict, client: HdskyClient, game: dict, lim
     rid = game.get("roundId")
     amount = _join_amount(cfg, game, limits)
     r = await _business_post(
-        ctx, client, _ACTION_PATH, {"action": "join", "amount": amount, "requestKey": request_key()}
+        ctx,
+        client,
+        _ACTION_PATH,
+        {"action": "join", "amount": amount, "requestKey": request_key()},
+        report_activity=False,
     )
     ok, msg = _portal_action_result(r)
     if ok:
@@ -1339,7 +1345,9 @@ async def _maybe_start_dealer(ctx: object, cfg: dict, client: HdskyClient, game:
     hi = _int_or(limits.get("maxAmount"), 10000) or 10000
     amount_cfg = _int_or(cfg.get("tenhalf_auto_dealer_amount") or 100)
     amount = max(lo, min(amount_cfg if amount_cfg is not None else 100, hi))
-    response = await _business_post(ctx, client, _START_PATH, {"amount": amount, "requestKey": request_key()})
+    response = await _business_post(
+        ctx, client, _START_PATH, {"amount": amount, "requestKey": request_key()}, report_activity=False
+    )
     ok, msg = _portal_action_result(response, include_transport_error=True)
     if ok:
         # 空闲快照可能指向别人的上一局，只用比快照及已结算局更新的回包局号。
@@ -1385,7 +1393,9 @@ async def _submit_action(
     if ctx.kv.get(_LAST_ACTION_KEY, "") == sig:
         ctx.log.debug("十点半决策未变化（%s），不重复提交", sig)
         return False
-    r = await _business_post(ctx, client, _ACTION_PATH, {"action": action, "requestKey": request_key()})
+    r = await _business_post(
+        ctx, client, _ACTION_PATH, {"action": action, "requestKey": request_key()}, report_activity=False
+    )
     ok, msg = _portal_action_result(r)
     if not ok:
         ctx.log.warning("十点半 %s 失败 #%s: %s", action, rid, msg)
