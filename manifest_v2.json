@@ -58,7 +58,7 @@
     "juai_checkin": {
       "name": "JUAI 自动签到",
       "id": "juai_checkin",
-      "version": "2.0.5",
+      "version": "2.0.7",
       "min_platform_version": "2.0.5.3",
       "author": "Yy",
       "description": "JUAI 自动签到（多账号）：AWBotHub V2 原生存储、托管任务与 cron 调度，保留原配置表单和 30 天 session 缓存。",

@@ -2,14 +2,13 @@
 # AWBotHub 插件：JUAI 自动签到
 #
 # 每日自动签到 juai（https://www.juaiapi.com）。登录已强制 reCAPTCHA v3，
-# 用平台托管浏览器走一遍登录页让前端自己 grecaptcha.execute，抽出 30 天
-# session 写入 ctx.storage；之后签到 / 余额仍走 REST。契约见 docs/juai-api.md。
+# 用平台托管浏览器登录，抽出 session 并换取 access token 写入 ctx.storage。
+# 日常签到和余额查询优先复用 token；Cookie 用于换取 token 和原有浏览器兜底。
 #   1. 浏览器打开 /login → 勾协议 → 填账密 → 点「继续」过 recaptcha
 #   2. 抽出 session Cookie + localStorage.user.id（New-Api-User）
-#   3. GET  /api/user/checkin 查签到状态（需 session cookie + New-Api-User 头）
+#   3. GET  /api/user/checkin 查签到状态（access token + New-Api-User 头）
 #   4. POST /api/user/checkin 执行签到；「今日已签到」错误视为已完成
-#   5. GET  /api/user/self 读剩余额度；GET /api/status 读额度单位换算
-#      （quota_per_unit=500000，quota_display_type=USD，即 50 万额度 = $1）
+#   5. GET  /api/user/self 读剩余额度；按站点固定配置换算（50 万额度 = $1）
 # 支持多账号列表、定时签到、手动触发、结果汇总（含每账号剩余额度）通知。
 # =============================================================================
 
@@ -44,6 +43,10 @@ _run_lock: asyncio.Lock | None = None
 _background_tasks: set[asyncio.Task[dict[str, Any]]] = set()
 _storage_tasks: set[asyncio.Task[Any]] = set()
 _storage_state: dict[str, Any] = {}
+
+
+class _CredentialNetworkError(RuntimeError):
+    """凭据链网络失败，不应触发浏览器登录。"""
 
 
 def _bounded_int(value: Any, default: int, low: int, high: int) -> int:
@@ -91,11 +94,12 @@ def _stored(key: str, default: Any = None) -> Any:
     return _storage_state.get(key, default)
 
 
-def _persist(ctx: Any, key: str, value: Any) -> None:
+def _persist(ctx: Any, key: str, value: Any) -> asyncio.Task[Any]:
     _storage_state[key] = value
     task = ctx.create_task(ctx.storage.set(key, value), name=f"juai-storage:{key}")
     _storage_tasks.add(task)
     task.add_done_callback(_storage_tasks.discard)
+    return task
 
 
 def _load_done_emails(ctx: Any, today: str) -> set[str]:
@@ -114,15 +118,21 @@ def _save_done_emails(ctx: Any, today: str, emails: set[str]) -> None:
     _persist(ctx, DONE_TODAY_KEY, {"date": today, "emails": sorted(normalized)})
 
 
-def _safe_json(resp: httpx.Response) -> dict[str, Any]:
-    """响应体解析为 dict；非 JSON 返回空 dict，由调用方按失败处理。"""
+def _safe_json(resp: httpx.Response, *, strict: bool = False) -> dict[str, Any]:
+    """响应体解析为 dict；凭据请求使用严格模式，避免把解析失败当成失效。"""
     try:
         data = resp.json()
     except (ValueError, httpx.DecodingError):
-        return {}
-    return data if isinstance(data, dict) else {}
+        data = None
+    if isinstance(data, dict):
+        return data
+    if strict:
+        raise _CredentialNetworkError("凭据请求网络失败：响应不是 JSON 对象")
+    return {}
 
 
+_QUOTA_PER_UNIT = 500_000
+_QUOTA_DISPLAY_TYPE = "USD"
 _QUOTA_SYMBOLS = {"USD": "$", "CNY": "¥"}
 
 
@@ -144,20 +154,9 @@ def _quota_unit_from_results(account_results: list[dict[str, Any]]) -> tuple[flo
 
 
 async def _fetch_quota_unit(client: httpx.AsyncClient) -> tuple[float, str]:
-    """用带 session Cookie 的客户端读 /api/status 的 quota_per_unit / quota_display_type。
-
-    失败返回 (0, "")，调用方退回原始额度值展示。
-    """
-    try:
-        data = _safe_json(await client.get("/api/status"))
-    except httpx.HTTPError:
-        return 0.0, ""
-    status = data.get("data") or {}
-    per_unit = status.get("quota_per_unit")
-    display_type = str(status.get("quota_display_type") or "")
-    if isinstance(per_unit, (int, float)) and per_unit > 0:
-        return float(per_unit), display_type
-    return 0.0, ""
+    """站点固定配置：50 万额度 = $1；状态接口在 token 认证下只回匿名级字段，不再请求。"""
+    # 保留调用签名；系数已固定，不再使用 client。
+    return (float(_QUOTA_PER_UNIT), _QUOTA_DISPLAY_TYPE)
 
 
 async def _fetch_balance(client: httpx.AsyncClient, user_id: str) -> int | float | None:
@@ -408,15 +407,57 @@ def _browser_login(page: Any, email: str, password: str) -> dict[str, str]:
     raise RuntimeError(f"登录超时，未进入控制台；{_page_debug(page)}")
 
 
-async def _session_alive(client: httpx.AsyncClient, user_id: str) -> bool:
-    """用签到状态接口探活缓存 session；未登录 / 网络失败视为失效。"""
-    if not user_id:
-        return False
+def _juai_client(ctx: Any, headers: dict[str, str]) -> httpx.AsyncClient:
+    """创建单一认证方式的直连或平台代理客户端。"""
+
+    async def omit_cookie(request: httpx.Request) -> None:
+        # 服务端可能在前一个响应中设置 Cookie，token 请求仍不得带出。
+        request.headers.pop("Cookie", None)
+
+    return httpx.AsyncClient(
+        base_url=BASE_URL,
+        timeout=REQUEST_TIMEOUT,
+        headers=headers,
+        proxy=getattr(getattr(ctx, "settings", None), "proxy_url", "") or None,
+        trust_env=False,
+        event_hooks={"request": [omit_cookie]} if "Authorization" in headers else None,
+    )
+
+
+async def _credential_json(client: httpx.AsyncClient, path: str) -> tuple[int, dict[str, Any]]:
+    """请求凭据端点，只暴露安全的网络错误摘要。"""
     try:
-        data = _safe_json(await client.get("/api/user/checkin", headers={"New-Api-User": user_id}))
-    except httpx.HTTPError:
-        return False
-    return bool(data.get("success"))
+        response = await client.get(path)
+    except httpx.HTTPError as exc:
+        raise _CredentialNetworkError(f"凭据请求网络失败：{type(exc).__name__}") from None
+    if response.status_code >= 500:
+        raise _CredentialNetworkError(f"凭据请求网络失败：HTTP {response.status_code}")
+    return response.status_code, _safe_json(response, strict=True)
+
+
+async def _session_alive(client: httpx.AsyncClient, *, is_token: bool) -> dict[str, Any] | None:
+    """有效返回签到状态，明确失效返回 None，网络或未知响应抛错。"""
+    code, data = await _credential_json(client, "/api/user/checkin")
+    if data.get("success") is True:
+        return data
+    messages = f"{data.get('message', '')} {data.get('msg', '')}".casefold()
+    if is_token and data.get("success") is False and "invalid access token" in messages:
+        return None
+    if not is_token and (code == 401 or "not logged in" in messages):
+        return None
+    raise _CredentialNetworkError("凭据探活失败：无法确认凭据状态")
+
+
+async def _fetch_token(client: httpx.AsyncClient) -> str | None:
+    """用 Cookie 换取 access token；换取被拒绝或 token 为空时返回 None。"""
+    code, data = await _credential_json(client, "/api/user/token")
+    token = data.get("data")
+    messages = f"{data.get('message', '')} {data.get('msg', '')}".casefold()
+    if code == 401 or data.get("success") is False or "not logged in" in messages:
+        return None
+    if data.get("success") is True and isinstance(token, str):
+        return token or None
+    raise _CredentialNetworkError("token 换取失败：站点响应不符合契约")
 
 
 def _cached_session(sessions: dict[str, Any], email: str) -> dict[str, str] | None:
@@ -425,33 +466,42 @@ def _cached_session(sessions: dict[str, Any], email: str) -> dict[str, str] | No
         return None
     cookie = str(raw.get("cookie") or "")
     user_id = str(raw.get("user_id") or "")
-    if cookie and user_id:
-        return {"cookie": cookie, "user_id": user_id}
+    token = str(raw.get("token") or "")
+    if (cookie or token) and user_id:
+        return {"cookie": cookie, "user_id": user_id, "token": token}
     return None
 
 
-async def _ensure_session(ctx: Any, email: str, password: str) -> dict[str, str]:
-    """复用 kv 里的 session；失效或不存在则浏览器登录并写回。"""
+async def _ensure_session(ctx: Any, email: str, password: str) -> tuple[dict[str, str], dict[str, Any] | None]:
+    """按 token → Cookie → 浏览器顺序恢复凭据，网络失败不触发重登。"""
     sessions = _stored(SESSION_KEY, {}) or {}
-    if not isinstance(sessions, dict):
-        sessions = {}
+    sessions = dict(sessions) if isinstance(sessions, dict) else {}
+    key = email.casefold()
+    masked = _masked_email(email)
     cached = _cached_session(sessions, email)
     if cached:
-        async with httpx.AsyncClient(
-            base_url=BASE_URL,
-            timeout=REQUEST_TIMEOUT,
-            headers={"Cookie": cached["cookie"]},
-        ) as client:
-            if await _session_alive(client, cached["user_id"]):
-                ctx.log.info("[登录][%s] 复用缓存 session", _masked_email(email))
-                return cached
-        ctx.log.info("[登录][%s] 缓存 session 已失效，改走浏览器登录", _masked_email(email))
+        user_header = {"New-Api-User": cached["user_id"]}
+        if cached["token"]:
+            async with _juai_client(ctx, {**user_header, "Authorization": cached["token"]}) as client:
+                status = await _session_alive(client, is_token=True)
+            if status is not None:
+                ctx.log.info("[登录][%s] 复用缓存 token", masked)
+                return cached, status
+        if cached["cookie"]:
+            async with _juai_client(ctx, {**user_header, "Cookie": cached["cookie"]}) as client:
+                cookie_status = await _session_alive(client, is_token=False)
+                if cookie_status is not None:
+                    token = await _fetch_token(client)
+                    if token:
+                        cached["token"] = token
+                        await _persist(ctx, SESSION_KEY, {**sessions, key: cached})
+                        ctx.log.info("[登录][%s] 已用缓存 Cookie 换取并保存 token", masked)
+                        return cached, cookie_status
+        ctx.log.info("[登录][%s] 缓存凭据不可用，改走浏览器登录", masked)
 
     browser = getattr(ctx, "browser", None)
     if browser is None:
         raise RuntimeError("平台托管浏览器不可用，无法完成 recaptcha 登录")
-
-    masked = _masked_email(email)
 
     def action(page: Any) -> dict[str, str]:
         try:
@@ -477,10 +527,7 @@ async def _ensure_session(ctx: Any, email: str, password: str) -> dict[str, str]
             cookie = str((result or {}).get("cookie") or "")
             user_id = str((result or {}).get("user_id") or "")
             if cookie and user_id:
-                sessions[email.casefold()] = {"cookie": cookie, "user_id": user_id}
-                _persist(ctx, SESSION_KEY, sessions)
-                ctx.log.info("[登录][%s] 已写入 session 缓存", masked)
-                return {"cookie": cookie, "user_id": user_id}
+                break
             last_err = RuntimeError("浏览器登录未拿到有效会话")
         except Exception as exc:  # noqa: BLE001 - 单次失败收敛后重试
             last_err = exc
@@ -493,12 +540,24 @@ async def _ensure_session(ctx: Any, email: str, password: str) -> dict[str, str]
                 last_err,
             )
             await asyncio.sleep(BROWSER_RETRY_INTERVAL)
-    raise RuntimeError(f"浏览器登录重试 {BROWSER_LOGIN_ATTEMPTS} 次仍失败：{last_err}")
+    else:
+        raise RuntimeError(f"浏览器登录重试 {BROWSER_LOGIN_ATTEMPTS} 次仍失败：{last_err}")
+
+    session = {"cookie": cookie, "user_id": user_id}
+    await _persist(ctx, SESSION_KEY, {**sessions, key: session})
+    async with _juai_client(ctx, {"Cookie": cookie, "New-Api-User": user_id}) as client:
+        token = await _fetch_token(client)
+    if not token:
+        raise RuntimeError("浏览器登录成功，但站点未签发 token")
+    session = {**session, "token": token}
+    await _persist(ctx, SESSION_KEY, {**sessions, key: session})
+    ctx.log.info("[登录][%s] 已写入 Cookie 和 token 缓存", masked)
+    return session, None
 
 
 def _browser_checkin_action(page: Any, user_id: str) -> dict[str, Any]:
     return page.evaluate(
-        """async ({ userId }) => {
+        """async ({ userId, quota }) => {
             const headers = { 'New-Api-User': userId };
             const request = async (path, options = {}) => {
                 const response = await fetch(path, { credentials: 'include', headers, ...options });
@@ -506,29 +565,31 @@ def _browser_checkin_action(page: Any, user_id: str) -> dict[str, Any]:
             };
             let checkin = null;
             try {
-            const status = await request('/api/user/checkin');
-            if (status?.success && status?.data?.enabled !== false && !status?.data?.stats?.checked_in_today) {
-                checkin = { success: false };
-                checkin = await request('/api/user/checkin', {
-                    method: 'POST',
-                    headers: { ...headers, 'Content-Type': 'application/json' },
-                    body: '{}',
-                });
-            }
-            const self = await request('/api/user/self');
-            const quota = await fetch('/api/status', { credentials: 'include' })
-                .then(response => response.json())
-                .catch(() => ({}));
-            return { status, checkin, self, quota };
+                const status = await request('/api/user/checkin');
+                if (status?.success && status?.data?.enabled !== false && !status?.data?.stats?.checked_in_today) {
+                    checkin = { success: false };
+                    checkin = await request('/api/user/checkin', {
+                        method: 'POST',
+                        headers: { ...headers, 'Content-Type': 'application/json' },
+                        body: '{}',
+                    });
+                }
+                const self = await request('/api/user/self');
+                return { status, checkin, self, quota };
             } catch (error) {
                 return { checkin, error: String(error) };
             }
         }""",
-        {"userId": user_id},
+        {
+            "userId": user_id,
+            "quota": {
+                "data": {"quota_per_unit": _QUOTA_PER_UNIT, "quota_display_type": _QUOTA_DISPLAY_TYPE},
+            },
+        },
     )
 
 
-async def _checkin_with_browser(ctx: Any, session: dict[str, str]) -> dict[str, Any]:
+async def _checkin_with_browser(ctx: Any, session: dict[str, str], *, report_activity: bool = True) -> dict[str, Any]:
     browser = getattr(ctx, "browser", None)
     if browser is None:
         raise RuntimeError("平台托管浏览器不可用，无法执行浏览器签到兜底")
@@ -546,9 +607,13 @@ async def _checkin_with_browser(ctx: Any, session: dict[str, str]) -> dict[str, 
     payload = payload if isinstance(payload, dict) else {}
     status_data = payload.get("status") if isinstance(payload.get("status"), dict) else {}
     checkin_data = payload.get("checkin") if isinstance(payload.get("checkin"), dict) else {}
-    if payload.get("checkin") is not None and "已签到" not in str(checkin_data.get("message") or ""):
-        if hasattr(ctx, "record_activity"):
-            ctx.record_activity(success=bool(checkin_data.get("success")))
+    if (
+        report_activity
+        and payload.get("checkin") is not None
+        and "已签到" not in str(checkin_data.get("message") or "")
+        and hasattr(ctx, "record_activity")
+    ):
+        ctx.record_activity(success=bool(checkin_data.get("success")))
     if payload.get("error"):
         raise RuntimeError(str(payload["error"]))
     self_data = payload.get("self") if isinstance(payload.get("self"), dict) else {}
@@ -606,9 +671,10 @@ async def _checkin_with_browser(ctx: Any, session: dict[str, str]) -> dict[str, 
 async def _checkin_one(
     client: httpx.AsyncClient,
     user_id: str,
+    status_data: dict[str, Any],
     ctx: Any = None,
 ) -> dict[str, Any]:
-    """单账号签到：查状态 → 未签到才 POST → 读剩余额度。客户端须已带 session Cookie。
+    """使用 token 与探活状态签到：未签到才 POST，最后读剩余额度。
 
     返回 {ok, already, message}，登录成功的账号另附 balance（剩余额度原始值）。
     """
@@ -624,8 +690,6 @@ async def _checkin_one(
     per_unit, display_type = await _fetch_quota_unit(client)
 
     item: dict[str, Any]
-    status_resp = await client.get("/api/user/checkin", headers=headers)
-    status_data = _safe_json(status_resp)
     already = False
     if status_data.get("success"):
         checkin_data = status_data.get("data") or {}
@@ -709,21 +773,44 @@ async def _run(
                 email = account["email"]
                 masked = _masked_email(email)
                 ctx.log.info("[签到][%s/%s][%s] 开始", index, len(accounts), masked)
+                token = ""
                 try:
-                    session = await _ensure_session(ctx, email, account["password"])
-                    try:
-                        async with httpx.AsyncClient(
-                            base_url=BASE_URL,
-                            timeout=REQUEST_TIMEOUT,
-                            headers={"Cookie": session["cookie"]},
-                        ) as client:
-                            item = await _checkin_one(client, session["user_id"], ctx)
-                    except httpx.HTTPError as exc:
-                        ctx.log.warning("[签到][%s] REST 请求失败，改用浏览器同源接口：%r", masked, exc)
-                        item = await _checkin_with_browser(ctx, session)
-                except Exception as exc:  # noqa: BLE001 - 登录/浏览器失败收敛到单账号结果
-                    item = {"ok": False, "already": False, "message": f"登录失败：{exc}"}
-                    ctx.log.error("[签到][%s] 登录失败：%r", masked, exc)
+                    session, status = await _ensure_session(ctx, email, account["password"])
+                    token = session["token"]
+                    headers = {
+                        "Authorization": token,
+                        "New-Api-User": session["user_id"],
+                    }
+                    async with _juai_client(ctx, headers) as client:
+                        if status is None:
+                            status = await _session_alive(client, is_token=True)
+                            if status is None:
+                                raise RuntimeError("新换取的 token 已失效")
+                        try:
+                            item = await _checkin_one(client, session["user_id"], status, ctx)
+                        except httpx.HTTPError as exc:
+                            if not session["cookie"]:
+                                raise _CredentialNetworkError(f"REST 请求网络失败：{type(exc).__name__}") from None
+                            ctx.log.warning(
+                                "[签到][%s] REST 请求失败，改用浏览器同源接口：%s",
+                                masked,
+                                type(exc).__name__,
+                            )
+                            # REST POST 已记过失败；浏览器兜底不再为同一账号重复计数。
+                            item = await _checkin_with_browser(ctx, session, report_activity=False)
+                except _CredentialNetworkError as exc:
+                    item = {"ok": False, "already": False, "message": str(exc)}
+                    ctx.log.error("[签到][%s] %s", masked, item["message"])
+                except Exception as exc:  # noqa: BLE001 - 不输出可能含凭据的原始异常
+                    reason = type(exc).__name__ if token else str(exc)
+                    item = {
+                        "ok": False,
+                        "already": False,
+                        "message": f"登录或签到失败：{reason}",
+                    }
+                    ctx.log.error("[签到][%s] %s", masked, item["message"])
+                if token:
+                    item["message"] = item["message"].replace(token, "[已遮蔽]")
                 account_results.append(item)
                 if item["ok"]:
                     done_emails.add(email.casefold())

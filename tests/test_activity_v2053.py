@@ -62,9 +62,10 @@ async def test_juai_per_account_only_after_post(already: bool, success: bool) ->
             return httpx.Response(200, json={"success": success, "message": "完成" if success else "失败"})
         return httpx.Response(200, json={"success": True, "data": {"stats": {"checked_in_today": already}}})
 
+    status_data = {"success": True, "data": {"stats": {"checked_in_today": already}}}
     async with httpx.AsyncClient(base_url=juai.BASE_URL, transport=httpx.MockTransport(transport)) as client:
-        await juai._checkin_one(client, "1", ctx)
-        await juai._checkin_one(client, "2", ctx)
+        await juai._checkin_one(client, "1", status_data, ctx)
+        await juai._checkin_one(client, "2", status_data, ctx)
     assert ctx.record_activity.call_count == (0 if already else 2)
     if not already:
         assert [call.kwargs["success"] for call in ctx.record_activity.call_args_list] == [success, success]
@@ -225,3 +226,38 @@ async def test_browser_failure_preserves_attempt_outcome(checkin: dict | None, e
     with pytest.raises(RuntimeError, match="network failed"):
         await juai._checkin_with_browser(ctx, {"user_id": "1", "cookie": "fake"})
     assert [call.kwargs["success"] for call in ctx.record_activity.call_args_list] == expected
+
+
+@pytest.mark.parametrize("user_id,enabled", [("", True), ("1", False)])
+async def test_juai_without_submission_never_counts(user_id: str, enabled: bool) -> None:
+    ctx = SimpleNamespace(record_activity=Mock())
+    client = SimpleNamespace(post=AsyncMock(), get=AsyncMock())
+    result = await juai._checkin_one(client, user_id, {"success": True, "data": {"enabled": enabled}}, ctx)
+    assert result["ok"] is False
+    client.post.assert_not_awaited()
+    client.get.assert_not_awaited()
+    ctx.record_activity.assert_not_called()
+
+
+async def test_juai_post_already_checked_in_never_counts() -> None:
+    ctx = SimpleNamespace(record_activity=Mock())
+    client = SimpleNamespace(
+        post=AsyncMock(return_value=httpx.Response(200, json={"success": False, "message": "今日已签到"})),
+        get=AsyncMock(return_value=httpx.Response(200, json={"success": True, "data": {"quota": 500_000}})),
+    )
+    result = await juai._checkin_one(client, "1", {"success": True}, ctx)
+    assert result["ok"] is True and result["already"] is True
+    client.post.assert_awaited_once_with("/api/user/checkin", headers={"New-Api-User": "1"}, json={})
+    ctx.record_activity.assert_not_called()
+
+
+async def test_juai_post_network_failure_reports_once_and_propagates() -> None:
+    ctx = SimpleNamespace(record_activity=Mock())
+    error = httpx.ReadTimeout("network failed")
+    client = SimpleNamespace(post=AsyncMock(side_effect=error), get=AsyncMock())
+    with pytest.raises(httpx.ReadTimeout) as raised:
+        await juai._checkin_one(client, "1", {"success": True}, ctx)
+    assert raised.value is error
+    client.post.assert_awaited_once()
+    client.get.assert_not_awaited()
+    ctx.record_activity.assert_called_once_with(success=False)
