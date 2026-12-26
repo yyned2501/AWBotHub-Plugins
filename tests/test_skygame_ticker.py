@@ -1,115 +1,111 @@
-# -*- coding: utf-8 -*-
-# skyGame · 轮询循环（games/ticker.py）单元测试
-#
-# 覆盖：固定间隔/整分钟对齐的延时计算、start 用 ctx.create_task 注册并取消旧循环、
-# 单轮异常不拖垮循环。核心回归：轮询不得走 ctx.schedule（平台活跃度按 tick 计次）。
+"""平台调度恢复与后台每轮独立治理回归。"""
 
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator, Iterator
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from plugins_v2.skyGame.games import ticker
 
 
-class _Task:
-    def __init__(self) -> None:
-        self.cancelled = False
-        self._done = False
-
-    def done(self) -> bool:
-        return self._done
-
-    def cancel(self) -> None:
-        self.cancelled = True
-        self._done = True
-
-
-class _Log:
-    def __init__(self) -> None:
-        self.records: list[tuple[str, str]] = []
-
-    def error(self, msg: str, *args: object) -> None:
-        self.records.append(("ERROR", msg % args if args else msg))
-
-
-class _Ctx:
-    def __init__(self) -> None:
-        self.log = _Log()
-        self.created: list[tuple[str, object, _Task]] = []
-
-    def create_task(self, coro: object, name: str = "") -> _Task:
-        task = _Task()
-        self.created.append((name, coro, task))
-        close = getattr(coro, "close", None)
-        if callable(close):
-            close()  # 不真跑无限循环，避免 coroutine never awaited 警告
-        return task
-
-
 @pytest.fixture(autouse=True)
-def _clean_loops() -> object:
-    ticker._loops.clear()
+def _clean_registry() -> Iterator[None]:
     ticker._fns.clear()
     ticker._specs.clear()
     yield
-    ticker._loops.clear()
     ticker._fns.clear()
     ticker._specs.clear()
 
 
-def test_next_delay_fixed_interval() -> None:
-    assert ticker._next_delay(5, None) == 5
-    assert ticker._next_delay(0.1, None) == 0.5  # 下限 0.5s，防止空转
-
-
-def test_next_delay_aligns_to_minute_boundary(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(ticker.time, "time", lambda: 1_000_030.0)
-    # 1_000_030 % 600 = 430 → 等 170 秒到下一个 10 分边界
-    assert ticker._next_delay(600, 10) == 170
-
-
-def test_start_uses_create_task_and_stop_cancels(monkeypatch: pytest.MonkeyPatch) -> None:
-    ctx = _Ctx()
-
-    async def fn() -> None:
-        pass
-
-    ticker.start(ctx, "demo", fn, interval=5, name="演示")
-    assert [name for name, _, _ in ctx.created] == ["演示"]
-    assert ticker._fns["demo"] is fn
-    assert ticker._specs["demo"] == {"interval": 5, "align_minutes": None, "name": "演示"}
-
+@pytest.mark.parametrize("interval", [0.1, 5, 60])
+def test_interval_uses_platform_not_create_task(interval: float) -> None:
+    ctx = SimpleNamespace(schedule_interval=Mock(), create_task=Mock())
+    callback = AsyncMock()
+    ticker.start(ctx, "demo", callback, interval=interval, name="演示")
+    ctx.schedule_interval.assert_called_once_with("演示", callback, seconds=max(0.5, interval))
+    ctx.create_task.assert_not_called()
+    assert ticker._fns["demo"] is callback
     ticker.stop(ctx, "demo")
-    assert ctx.created[0][2].cancelled is True
+    ticker.stop(ctx, "demo")
     assert "demo" not in ticker._fns
-    ticker.stop(ctx, "demo")  # 重复 stop 静默
 
 
-def test_start_replaces_previous_loop(monkeypatch: pytest.MonkeyPatch) -> None:
-    ctx = _Ctx()
-
-    async def fn() -> None:
-        pass
-
-    ticker.start(ctx, "demo", fn, interval=5)
-    ticker.start(ctx, "demo", fn, interval=5)
-    assert len(ctx.created) == 2
-    assert ctx.created[0][2].cancelled is True  # 旧循环被取消，不会出现双份轮询
+@pytest.mark.parametrize("minutes,cron", [(5, "*/5"), (10, "*/10"), (30, "*/30"), (60, 0)])
+def test_aligned_poll_uses_cron(minutes: int, cron: object) -> None:
+    ctx = SimpleNamespace(schedule_cron=Mock(), create_task=Mock())
+    callback = AsyncMock()
+    ticker.start(ctx, "demo", callback, interval=minutes * 60, align_minutes=minutes)
+    ctx.schedule_cron.assert_called_once_with("demo", callback, minute=cron, second=0)
+    ctx.create_task.assert_not_called()
 
 
-@pytest.mark.asyncio
-async def test_run_survives_exception_and_keeps_looping() -> None:
-    ctx = _Ctx()
-    calls = 0
+async def test_background_rounds_execute_independently_and_close_on_cancel(monkeypatch: pytest.MonkeyPatch) -> None:
+    in_execute = False
+    rounds = []
+    closed = []
+    operations = []
 
-    async def boom() -> None:
-        nonlocal calls
-        calls += 1
-        raise RuntimeError("单轮失败")
+    async def execute(operation: str, callback: object) -> float:
+        nonlocal in_execute
+        assert not in_execute
+        in_execute = True
+        operations.append(operation)
+        try:
+            return await callback()
+        finally:
+            in_execute = False
 
-    with pytest.raises(asyncio.TimeoutError):
-        await asyncio.wait_for(ticker._run(ctx, boom, 0.5, None, "演示"), timeout=0.8)
-    assert calls >= 1
-    assert any("演示 轮询异常" in msg for _, msg in ctx.log.records)
+    async def source() -> AsyncIterator[float]:
+        try:
+            for n in range(10):
+                assert in_execute
+                rounds.append(n)
+                yield 5
+        finally:
+            closed.append(True)
+
+    async def sleep(delay: float) -> None:
+        assert not in_execute
+        assert delay == 5
+        if len(rounds) == 2:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(ticker.asyncio, "sleep", sleep)
+    with pytest.raises(asyncio.CancelledError):
+        await ticker._run_polls(SimpleNamespace(execute=execute), source())
+    assert operations == ["poll", "poll"]
+    assert rounds == [0, 1]
+    assert closed == [True]
+
+
+async def test_authorization_rejection_never_advances_rounds() -> None:
+    attempted = []
+
+    async def source() -> AsyncIterator[float]:
+        attempted.append(True)
+        yield 5
+
+    ctx = SimpleNamespace(execute=AsyncMock(side_effect=PermissionError("未授权")))
+    with pytest.raises(PermissionError):
+        await ticker._run_polls(ctx, source())
+    assert attempted == []
+    ctx.execute.assert_awaited_once()
+
+
+async def test_non_divisor_minutes_keep_epoch_alignment(monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx = SimpleNamespace(schedule_cron=Mock(), create_task=Mock())
+    callback = AsyncMock()
+    ticker.start(ctx, "demo", callback, interval=420, align_minutes=7)
+    ctx.schedule_cron.assert_called_once_with("demo", ctx.schedule_cron.call_args.args[1], minute="*", second=0)
+    scheduled = ctx.schedule_cron.call_args.args[1]
+    monkeypatch.setattr(ticker.time, "time", lambda: 420.0)
+    await scheduled()
+    callback.assert_awaited_once()
+    monkeypatch.setattr(ticker.time, "time", lambda: 480.0)
+    await scheduled()
+    callback.assert_awaited_once()
+    ctx.create_task.assert_not_called()

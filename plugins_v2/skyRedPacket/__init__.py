@@ -25,7 +25,8 @@ import time
 __plugin__ = {
     "name": "天空红包",
     "id": "skyRedPacket",
-    "version": "2.6.2",
+    "version": "2.6.3",
+    "min_platform_version": "2.0.5.3",
     "author": "Yy",
     "description": "天空小秘（bot 8907007783）拼手气红包自动抢：先抢再重试，被拒（未发言）后加随机大延迟再重试。",
     "icon": "https://raw.githubusercontent.com/yyned2501/AWBotHub-Plugins/main/icons/skyRedPacket.svg",
@@ -33,6 +34,8 @@ __plugin__ = {
     "scope": "user",
     "plugin_api_version": 2,
     "changelog": (
+        "v2.6.3 更新：\n"
+        "- 适配平台 2.0.5.3：抢包按钮按实际尝试结果计次，已领取与结果通知不重复计数\n"
         "v2.6.2 更新：\n"
         "- 补充插件功能标签，插件市场与「我的插件」卡片可见；插件行为无变化\n"
         "v2.6.1 修复：\n"
@@ -268,7 +271,7 @@ def _result_text(result: object) -> str | None:
     return None
 
 
-async def _try_snatch(message: object, row: int, col: int, timeout: int = 10) -> str | None:
+async def _try_snatch(message: object, row: int, col: int, timeout: int = 10, *, ctx: object = None) -> str | None:
     """点击抢红包按钮，返回回调文本。失败返回 None。
 
     V2 平台底层是 Telethon（click(i=行, j=列)），Pyrogram 适配期是 click(x=行, y=列)，
@@ -290,8 +293,17 @@ async def _try_snatch(message: object, row: int, col: int, timeout: int = 10) ->
     try:
         result = await click(*args, **call_kwargs)
     except Exception:
+        if hasattr(ctx, "record_activity"):
+            ctx.record_activity(success=False)
         return None
-    return _result_text(result)
+    text = _result_text(result)
+    # 点击回调不是 Telegram 消息投递；每次实际尝试单独上报，已领取不重复记。
+    if text and any(word in text for word in ("已领取", "已抢过", "已经抢", "已经领取")):
+        return text
+    success = bool(text and "抢到" in text and not any(word in text for word in ("未抢到", "没抢到", "没有抢到")))
+    if hasattr(ctx, "record_activity"):
+        ctx.record_activity(success=success)
+    return text
 
 
 async def setup(ctx: object) -> None:
@@ -351,13 +363,14 @@ async def setup(ctx: object) -> None:
             ctx.log.info("初始延迟 %.1fs 后抢 chat=%s msg=%s", delay, chat_id, msg_id)
             await asyncio.sleep(delay)
 
-        result_text = await _try_snatch(message, row, col)
+        result_text = await _try_snatch(message, row, col, ctx=ctx)
         if result_text is None:
             ctx.log.warning("首次点击抢红包失败 chat=%s msg=%s", chat_id, msg_id)
             await ctx.notify(
                 f"🏠 群ID: {chat_id}\n\n⚠️ 抢红包失败（首次点击无效）\n\n🔗 消息链接\n   {msg_link}",
                 level="error",
                 category="失败",
+                count_activity=False,
             )
             return
 
@@ -372,6 +385,7 @@ async def setup(ctx: object) -> None:
                     f"🏠 群ID: {chat_id}\n\n📩 抢包结果\n   {result_text}\n\n🔗 消息链接\n   {msg_link}",
                     level="warning",
                     category="已结束",
+                    count_activity=False,
                 )
                 return
 
@@ -381,6 +395,7 @@ async def setup(ctx: object) -> None:
                     f"🏠 群ID: {chat_id}\n\n📩 抢包结果\n   {result_text}\n\n🔗 消息链接\n   {msg_link}",
                     level="success",
                     category="已抢",
+                    count_activity=False,
                 )
                 return
 
@@ -391,6 +406,7 @@ async def setup(ctx: object) -> None:
                     f"🏠 群ID: {chat_id}\n\n📩 抢包结果\n   {result_text}\n\n🔗 消息链接\n   {msg_link}",
                     level="success",
                     category="已抢",
+                    count_activity=False,
                 )
                 return
 
@@ -410,13 +426,14 @@ async def setup(ctx: object) -> None:
             )
             await asyncio.sleep(wait)
 
-            result_text = await _try_snatch(message, row, col)
+            result_text = await _try_snatch(message, row, col, ctx=ctx)
             if result_text is None:
                 ctx.log.warning("重试点击失败 chat=%s msg=%s", chat_id, msg_id)
                 await ctx.notify(
                     f"🏠 群ID: {chat_id}\n\n⚠️ 抢红包失败（重试点击无效）\n\n🔗 消息链接\n   {msg_link}",
                     level="error",
                     category="失败",
+                    count_activity=False,
                 )
                 return
 
@@ -439,6 +456,7 @@ async def setup(ctx: object) -> None:
             f"🏠 群ID: {chat_id}\n\n📩 抢包结果\n   {result_text}\n\n🔗 消息链接\n   {msg_link}",
             level=level,
             category=category,
+            count_activity=False,
         )
 
     ctx.log.info("天空红包插件已启用 (v%s)，抢红包 handler 已注册", __plugin__["version"])

@@ -174,7 +174,16 @@ async def _call(
     if action == "get":
         data = await client.get(_SCRATCH_PATH)
     else:
-        data = await _post(client, action, card_id, position)
+        try:
+            data = await _post(client, action, card_id, position)
+        except Exception:
+            if hasattr(ctx, "record_activity"):
+                ctx.record_activity(success=False)
+            raise
+        if hasattr(ctx, "record_activity"):
+            ctx.record_activity(
+                success=bool("_error" not in data and isinstance(data.get("scratch"), dict) and data.get("ok", True))
+            )
     if "_error" in data:
         ctx.log.warning("刮奖 %s 请求失败: %s", action, data["_error"] or "未知网络错误")
         client.reset_csrf()
@@ -183,7 +192,10 @@ async def _call(
         # 网关抖动/未登录会给出没有 scratch 的响应（HTTP 200 也算失败），此时什么都不刮最安全
         ctx.log.warning(
             "刮奖 %s 响应异常: ok=%s error=%s keys=%s",
-            action, data.get("ok"), data.get("error") or data.get("notice") or "", sorted(data)[:8],
+            action,
+            data.get("ok"),
+            data.get("error") or data.get("notice") or "",
+            sorted(data)[:8],
         )
         return None
     if not data.get("ok", True):
@@ -227,7 +239,11 @@ async def scratch_once(ctx: object, cfg: dict, client: HdskyClient) -> dict | No
         if _breakeven(view, unit):
             ctx.log.info(
                 "✅ 回本 卡#%s %d格 派奖%d 成本%d 净%+d",
-                card.get("id"), view["opened"], view["payout"], view["cost"], view["net"],
+                card.get("id"),
+                view["opened"],
+                view["payout"],
+                view["cost"],
+                view["net"],
             )
             abandoned = await _call(ctx, client, "abandon", card.get("id"))
             if abandoned is not None:
@@ -304,12 +320,20 @@ def record_card(ctx: object, cfg: dict, result: dict) -> None:
     now = time.time()
     day = _day_key(now)
     outcome = "breakeven" if int(result.get("net", 0) or 0) >= 0 else "loss"
-    _stats_append(ctx, {
-        "type": "card", "ts": round(now, 3), "date": day,
-        "card_id": result.get("card_id"), "cells": int(result.get("cells", 0) or 0),
-        "cost": int(result.get("cost", 0) or 0), "payout": int(result.get("payout", 0) or 0),
-        "net": int(result.get("net", 0) or 0), "outcome": outcome,
-    })
+    _stats_append(
+        ctx,
+        {
+            "type": "card",
+            "ts": round(now, 3),
+            "date": day,
+            "card_id": result.get("card_id"),
+            "cells": int(result.get("cells", 0) or 0),
+            "cost": int(result.get("cost", 0) or 0),
+            "payout": int(result.get("payout", 0) or 0),
+            "net": int(result.get("net", 0) or 0),
+            "outcome": outcome,
+        },
+    )
     data = _stats_load(ctx)
     bucket = data.get(day)
     if not isinstance(bucket, dict):  # 旧版按通道分桶的日汇总结构不同，今天重开一份
@@ -324,8 +348,13 @@ def record_card(ctx: object, cfg: dict, result: dict) -> None:
     _stats_save(ctx, data)
     ctx.log.info(
         "📊 刮奖记账 卡#%s %d格 派奖%d 成本%d 净%+d｜当日 %d张 累计净%+d",
-        result.get("card_id"), int(result.get("cells", 0) or 0), int(result.get("payout", 0) or 0),
-        int(result.get("cost", 0) or 0), int(result.get("net", 0) or 0), bucket["cards"], bucket["net"],
+        result.get("card_id"),
+        int(result.get("cells", 0) or 0),
+        int(result.get("payout", 0) or 0),
+        int(result.get("cost", 0) or 0),
+        int(result.get("net", 0) or 0),
+        bucket["cards"],
+        bucket["net"],
     )
 
 
@@ -343,7 +372,7 @@ def report_text(day: str, bucket: dict, history: dict, trend_days: int = 7) -> s
     if not cards:
         lines.append("  （当日无卡片结算）")
     days = [k for k in history if str(k) <= day and isinstance(history.get(k), dict)]
-    recent = sorted(days)[-max(1, min(trend_days, 14)):]
+    recent = sorted(days)[-max(1, min(trend_days, 14)) :]
     if len(recent) > 1:
         lines.append("")
         lines.append("近几日刮奖净额")
@@ -410,6 +439,7 @@ async def apply_loss_streak(ctx: object, cfg: dict, net: int) -> None:
             "想现在就继续，调大「连亏自动停止上限」并等下个整点时段",
             level="warning",
             category="刮奖",
+            count_activity=False,
         )
     except Exception as exc:  # noqa: BLE001 - 推送失败不影响停刮判定
         ctx.log.warning("刮奖停刮通知发送失败（渠道暂不可用）: %r", exc)
@@ -482,7 +512,7 @@ async def fallback_tick(ctx: object) -> None:
 
 
 def start(ctx: object) -> None:
-    """启动兜底轮询（60 秒，ctx.create_task 循环）；统计汇总由轮盘抽奖后统一推送。"""
+    """注册兜底轮询（60 秒）；统计汇总由轮盘抽奖后统一推送。"""
     cfg = ctx.config
     if not _enabled(cfg):
         ctx.log.info("刮奖兜底未启用")

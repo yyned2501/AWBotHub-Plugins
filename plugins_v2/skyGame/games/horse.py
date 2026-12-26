@@ -29,9 +29,10 @@ import datetime
 import inspect
 import json
 import re
+from collections.abc import AsyncIterator
 
-from . import ai_review, drop_guard, hdsky_auth
-from .hdsky import HdskyClient, request_key, resolve_proxy
+from . import ai_review, drop_guard, hdsky_auth, ticker
+from .hdsky import HdskyClient, _business_post, request_key, resolve_proxy
 
 _task: asyncio.Task[None] | None = None
 
@@ -47,10 +48,10 @@ _FEED_SUCCESS_BACKOFF_MS = 60 * 60 * 1000
 _COOLDOWN_CODES = frozenset({"cooldown", "feed_cooldown", "walk_cooldown", "divine_cooldown"})
 
 
-async def _horse_action(client: HdskyClient, action: str, **extra: object) -> dict:
+async def _horse_action(ctx: object, client: HdskyClient, action: str, **extra: object) -> dict:
     """POST /api/portal/horse/action，自动带 requestKey。"""
     body: dict = {"action": action, "requestKey": request_key(), **extra}
-    return await client.post("/api/portal/horse/action", body)
+    return await _business_post(ctx, client, "/api/portal/horse/action", body)
 
 
 def _feed_label(feed_type: str) -> str:
@@ -209,9 +210,7 @@ def _beijing_day() -> str:
 def _day_of_ms(ms: object) -> str:
     """毫秒时间戳换算北京时间日期；缺失或非法返回空串。"""
     try:
-        stamp = datetime.datetime.fromtimestamp(
-            int(ms) / 1000, datetime.timezone(datetime.timedelta(hours=8))
-        )
+        stamp = datetime.datetime.fromtimestamp(int(ms) / 1000, datetime.timezone(datetime.timedelta(hours=8)))
         return stamp.date().isoformat()
     except Exception:
         return ""
@@ -315,16 +314,26 @@ async def _notify_result(
     if is_feed:
         headers, rows, caption = _format_feed_table(payload, fallback, stamina_before)
         await ctx.notify_table(
-            headers, rows, caption=f"🐴 {warning}" if warning else caption, level="warning", category="养马"
+            headers,
+            rows,
+            caption=f"🐴 {warning}" if warning else caption,
+            level="warning",
+            category="养马",
+            count_activity=False,
         )
     elif is_walk:
         headers, rows, caption = _format_walk_table(payload, fallback, walk_today, walk_max)
         await ctx.notify_table(
-            headers, rows, caption=f"🐴 {warning}" if warning else caption, level="warning", category="养马"
+            headers,
+            rows,
+            caption=f"🐴 {warning}" if warning else caption,
+            level="warning",
+            category="养马",
+            count_activity=False,
         )
     else:
         msg = warning or result.get("message") or fallback
-        await ctx.notify(f"🐴 {msg}", level="warning", category="养马")
+        await ctx.notify(f"🐴 {msg}", level="warning", category="养马", count_activity=False)
 
 
 def _walk_fail_count(ctx: object, kv: object, key: str, today: str) -> int:
@@ -418,7 +427,7 @@ async def _do_feed(
     """执行一次喂食并处理冷却/通知。stamina_before 为喂前体力，通知表格展示变化量。"""
     cd_key = _DIVINE_CD_KEY if feed_type == "divine" else _FEED_CD_KEY
     now_ms = int(datetime.datetime.now().timestamp() * 1000)
-    r = await _horse_action(client, "feed", feedType=feed_type)
+    r = await _horse_action(ctx, client, "feed", feedType=feed_type)
     ctx.log.debug("喂食 %s（%s）", feed_type, reason)
     _feed_cooldown_handle(ctx, r, cd_key, now_ms)
     await _notify_result(ctx, cfg, r, f"喂{_feed_label(feed_type)}失败", stamina_before=stamina_before)
@@ -431,6 +440,7 @@ async def _care_once(ctx: object, cfg: dict, client: HdskyClient) -> None:
         data = await client.get("/api/portal/horse")
     except Exception as exc:
         import traceback
+
         ctx.log.error("养马状态请求异常: %r\n%s", exc, traceback.format_exc())
         raise
     if "_error" in data:
@@ -446,7 +456,7 @@ async def _care_once(ctx: object, cfg: dict, client: HdskyClient) -> None:
             ctx.kv.set("horse:no_horse_notified", 1)
             ctx.log.info("账号尚无马匹，需手动领养")
             if cfg.get("horse_notify", True):
-                await ctx.notify("🐴 账号还没有马，请到门户页面手动领养")
+                await ctx.notify("🐴 账号还没有马，请到门户页面手动领养", count_activity=False)
         return
     try:
         ctx.kv.delete("horse:no_horse_notified")
@@ -462,13 +472,13 @@ async def _care_once(ctx: object, cfg: dict, client: HdskyClient) -> None:
     # 死亡处理：复活昂贵（约 30 万银元），默认只提示不动作
     if st.get("isDead"):
         if cfg.get("horse_auto_revive", False) and balance >= int(profile.get("reviveCost", 0) or 0):
-            r = await _horse_action(client, "revive")
+            r = await _horse_action(ctx, client, "revive")
             await _notify_result(ctx, cfg, r, "复活失败")
         elif not _kv_get_sync(ctx, "horse:death_notified"):
             ctx.kv.set("horse:death_notified", 1)
             ctx.log.warning("马匹已死亡（未开启自动复活）")
             if cfg.get("horse_notify", True):
-                await ctx.notify("🐴 马匹已死亡，请处理（可开启自动复活）", level="error")
+                await ctx.notify("🐴 马匹已死亡，请处理（可开启自动复活）", level="error", count_activity=False)
         return
     try:
         ctx.kv.delete("horse:death_notified")
@@ -494,7 +504,9 @@ async def _care_once(ctx: object, cfg: dict, client: HdskyClient) -> None:
 
     # 玩家赛：体力足够 → 直接加入
     if match_joinable and stamina >= min_stamina:
-        r = await client.post("/api/portal/horse/race/action", {"action": "join", "requestKey": request_key()})
+        r = await _business_post(
+            ctx, client, "/api/portal/horse/race/action", {"action": "join", "requestKey": request_key()}
+        )
         ctx.log.debug(
             "加入玩家养马赛 #%s（报名额 %s 银元，体力 %d）", match.get("roundId"), match.get("amount"), stamina
         )
@@ -529,7 +541,9 @@ async def _care_once(ctx: object, cfg: dict, client: HdskyClient) -> None:
         feed_result = r.get("result", {}) or {}
         if not feed_result.get("ok", r.get("ok", False)):
             return
-        r = await client.post("/api/portal/horse/race/action", {"action": "join", "requestKey": request_key()})
+        r = await _business_post(
+            ctx, client, "/api/portal/horse/race/action", {"action": "join", "requestKey": request_key()}
+        )
         ctx.log.debug(
             "仙草补体力后加入玩家养马赛 #%s（体力 %d → %d）",
             match.get("roundId"),
@@ -580,7 +594,7 @@ async def _care_once(ctx: object, cfg: dict, client: HdskyClient) -> None:
         if now_ms < cooldown_until:
             ctx.log.debug("遛马冷却中，剩余 %d 分钟，跳过本轮", (cooldown_until - now_ms) // 60000)
             return
-        r = await _horse_action(client, "walk")
+        r = await _horse_action(ctx, client, "walk")
         result = r.get("result", {}) or {}
         if _is_cooldown(r):
             remain_ms = _remain_ms(r)
@@ -609,7 +623,9 @@ async def _care_once(ctx: object, cfg: dict, client: HdskyClient) -> None:
     elif drop_guard.paused(ctx) and cfg.get("horse_drop_guard", False):
         ctx.log.debug("掉落配额已满，跳过官方赛马报名")
     elif cfg.get("horse_auto_official_race", False) and official.get("signupOpen") and eligibility.get("canRace"):
-        r = await client.post("/api/portal/horse/race/action", {"action": "official_join", "requestKey": request_key()})
+        r = await _business_post(
+            ctx, client, "/api/portal/horse/race/action", {"action": "official_join", "requestKey": request_key()}
+        )
         ctx.log.debug("报名官方赛马")
         if r.get("ok", False):
             ctx.kv.set("horse:race_last_signup_date", today)
@@ -636,8 +652,14 @@ def _kv_get_sync(ctx: object, key: str, default: object = 0) -> object:
 
 
 async def _care_loop(ctx: object) -> None:
+    """保持长连接，每轮经平台授权与通知合并范围执行。"""
+    await ticker._run_polls(ctx, _care_rounds(ctx))
+
+
+async def _care_rounds(ctx: object) -> AsyncIterator[float]:
     """养护主循环：轮询状态 + 每轮最多一个动作。"""
     import traceback
+
     cfg = ctx.config
     interval = float(cfg.get("horse_poll_interval", 120) or 120)
 
@@ -647,7 +669,7 @@ async def _care_loop(ctx: object) -> None:
         while True:
             try:
                 if not cfg.get("horse_enabled", False):
-                    await asyncio.sleep(interval)
+                    yield interval
                     continue
 
                 # 每轮读最新配置（cookie 路径/门户地址可能被改）
@@ -662,26 +684,28 @@ async def _care_loop(ctx: object) -> None:
                 except Exception as cfg_exc:
                     ctx.log.error(
                         "养马 client.configure 异常: %r\n%s",
-                        cfg_exc, traceback.format_exc(),
+                        cfg_exc,
+                        traceback.format_exc(),
                     )
                     client.reset_csrf()
-                    await asyncio.sleep(interval)
+                    yield interval
                     continue
 
                 await _care_once(ctx, cfg, client)
-                await asyncio.sleep(interval)
+                yield interval
 
             except asyncio.CancelledError:
                 raise
             except Exception as e:
                 ctx.log.error(
                     "养马轮询异常: %r\n%s",
-                    e, traceback.format_exc(),
+                    e,
+                    traceback.format_exc(),
                 )
                 client.reset_csrf()
                 if cfg.get("horse_notify", True):
-                    await ctx.notify(f"🐴 养马轮询异常: {e}", level="warning")
-                await asyncio.sleep(interval)
+                    await ctx.notify(f"🐴 养马轮询异常: {e}", level="warning", count_activity=False)
+                yield interval
 
 
 def start(ctx: object) -> None:

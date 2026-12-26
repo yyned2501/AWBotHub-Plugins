@@ -3656,6 +3656,9 @@ class _PollCtx:
     async def notify(self, text: str, **kwargs: object) -> None:
         self.notifications.append(text)
 
+    async def execute(self, operation: str, callback: object) -> object:
+        return await callback()
+
 
 class _PollClient:
     def __init__(self, responses: list[dict[str, object]]) -> None:

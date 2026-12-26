@@ -177,7 +177,12 @@ async def _answer_and_submit(
             await _click_cell(message, row, col)
             ctx.log.info("点击按钮 (%d,%d)，答案 %s", row, col, ans)
         except Exception as e:
+            if hasattr(ctx, "record_activity"):
+                ctx.record_activity(success=False)
             ctx.log.warning("点击按钮失败: %r", e)
+        else:
+            if hasattr(ctx, "record_activity"):
+                ctx.record_activity()
     else:
         ctx.log.warning("未找到匹配答案 %s 的按钮，跳过", ans)
 
@@ -195,6 +200,7 @@ async def _answer_and_submit(
                 f"🔗 消息链接\n   {getattr(message, 'link', '')}",
                 level="success",
                 category="已答",
+                count_activity=False,
                 **account_kwargs,
             )
             ctx.log.info("已向机器人推送答题结果")

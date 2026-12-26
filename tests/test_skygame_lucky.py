@@ -281,8 +281,9 @@ def test_start_registers_zero_arg_tick() -> None:
     ctx.config = {}
     lucky.start(ctx)
 
-    assert ctx.schedules == []  # v1.32.0：走 create_task 循环，不注册 schedule
-    assert [name for name, _ in ctx.tasks] == ["天空游戏幸运轮盘"]
+    assert len(ctx.schedules) == 1
+    assert ctx.schedules[0][1:] == ("interval", {"seconds": 60})
+    assert ctx.tasks == []
     assert ticker._specs["lucky"]["interval"] == lucky._TICK_SECONDS
     assert inspect.signature(ticker._fns["lucky"]).parameters == {}  # 零参调用
 

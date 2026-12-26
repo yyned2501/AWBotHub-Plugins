@@ -76,6 +76,9 @@ class _GuardCtx:
     def schedule(self, fn: object, mode: str, **kwargs: object) -> None:
         self.schedules.append((fn, mode, dict(kwargs)))
 
+    def schedule_cron(self, name: str, fn: object, **kwargs: object) -> None:
+        self.schedules.append((fn, "cron", dict(kwargs)))
+
     def create_task(self, coro: object, name: str = "") -> object:
         self.tasks.append((name, coro))
         close = getattr(coro, "close", None)
@@ -310,7 +313,7 @@ async def test_send_failure_warns_once_per_hour(monkeypatch: pytest.MonkeyPatch,
     now[0] += 3599
     assert not await dg._send_info(ctx)
     assert len(ctx.notifications) == 1
-    assert ctx.notification_options == [{"level": "warning", "category": "掉落守卫"}]
+    assert ctx.notification_options == [{"level": "warning", "category": "掉落守卫", "count_activity": False}]
     now[0] += 1
     assert not await dg._send_info(ctx)
     assert len(ctx.notifications) == 2
@@ -361,7 +364,10 @@ async def test_private_parse_failure_and_tick_error_alerts_are_independent(
     await tick()
     assert len(ctx.notifications) == 2
     assert "tick 异常" in ctx.notifications[1]
-    assert all(options == {"level": "warning", "category": "掉落守卫"} for options in ctx.notification_options)
+    assert all(
+        options == {"level": "warning", "category": "掉落守卫", "count_activity": False}
+        for options in ctx.notification_options
+    )
     now[0] += 1
     await handlers[0](event)
     assert len(ctx.notifications) == 3
@@ -418,8 +424,9 @@ def test_start_registers_handler_and_zero_arg_tick() -> None:
     dg.start(ctx)
 
     assert len(registered) == 1
-    assert ctx.schedules == []  # v1.32.0：走 create_task 循环，不注册 schedule
-    assert [name for name, _ in ctx.tasks] == ["天空游戏掉落守卫"]
+    assert len(ctx.schedules) == 1
+    assert ctx.schedules[0][1:] == ("cron", {"minute": "*/10", "second": 0})
+    assert ctx.tasks == []
     spec = ticker._specs["drop_guard"]
     assert spec["align_minutes"] == 10  # drop_guard_interval 默认 10 → 整 10 分对齐
     assert spec["interval"] == 600
@@ -442,7 +449,7 @@ def test_start_cron_minute_follows_interval() -> None:
         ctx = _GuardCtx()
         ctx.config = {"drop_guard_interval": cfg_interval}
         ctx.filters = _Filters  # type: ignore[attr-defined]
-        ctx.on_message = lambda *a, **kw: (lambda fn: fn)  # type: ignore[attr-defined]
+        ctx.on_message = lambda *a, **kw: lambda fn: fn  # type: ignore[attr-defined]
         dg.start(ctx)
         return ticker._specs["drop_guard"]["align_minutes"]
 

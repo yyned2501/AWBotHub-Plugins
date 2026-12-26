@@ -87,6 +87,9 @@ class _ScratchCtx:
     def schedule(self, fn: object, mode: str, **kwargs: object) -> None:
         self.schedules.append((fn, mode, dict(kwargs)))
 
+    def schedule_interval(self, name: str, fn: object, **kwargs: object) -> None:
+        self.schedules.append((fn, "interval", dict(kwargs)))
+
     def create_task(self, coro: object, name: str = "") -> object:
         self.tasks.append((name, coro))
         close = getattr(coro, "close", None)
@@ -425,8 +428,9 @@ async def test_loss_streak_notify_failure_does_not_break_halt() -> None:
 
 def test_record_card_skipped_when_stats_disabled(tmp_path: Path) -> None:
     ctx = _ScratchCtx(str(tmp_path))
-    sc.record_card(ctx, {"scratch_stats_enabled": False},
-                     {"card_id": 1, "cells": 3, "payout": 100, "cost": 300, "net": -200})
+    sc.record_card(
+        ctx, {"scratch_stats_enabled": False}, {"card_id": 1, "cells": 3, "payout": 100, "cost": 300, "net": -200}
+    )
     assert not (tmp_path / sc._LEDGER_FILE).exists()
 
 
@@ -476,8 +480,9 @@ def test_start_registers_zero_arg_ticks() -> None:
     ctx.config = {"scratch_enabled": True, "scratch_fallback_minute": 50}
     sc.start(ctx)
 
-    assert ctx.schedules == []  # v1.32.0：走 create_task 循环，不注册 schedule
-    assert [name for name, _ in ctx.tasks] == ["天空游戏刮奖兜底"]
+    assert len(ctx.schedules) == 1
+    assert ctx.schedules[0][1:] == ("interval", {"seconds": 60})
+    assert ctx.tasks == []
     assert ticker._specs["scratch"]["interval"] == sc._TICK_SECONDS
     assert len(inspect.signature(ticker._fns["scratch"]).parameters) == 0  # 零参调用
 
@@ -494,4 +499,5 @@ def test_start_omits_report_schedule_when_stats_disabled() -> None:
     ctx = _ScratchCtx()
     ctx.config = {"scratch_enabled": True, "scratch_stats_enabled": False}
     sc.start(ctx)
-    assert [name for name, _ in ctx.tasks] == ["天空游戏刮奖兜底"]
+    assert len(ctx.schedules) == 1
+    assert ctx.tasks == []

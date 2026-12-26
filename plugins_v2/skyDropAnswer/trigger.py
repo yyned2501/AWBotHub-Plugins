@@ -36,9 +36,6 @@ _INFO_REMAINING_RE = re.compile(r"当前时段剩余掉落[:：]\s*(\d+)")
 
 # 当前插件实例的整轮任务；热重载/卸载时主动取消，避免旧任务继续发消息。
 _round_task: asyncio.Task[None] | None = None
-# 低频 tick 循环（v2.1.13 起用 ctx.create_task，不再注册 ctx.schedule：
-# 平台活跃度按 schedule 每次回调计 1 次，60s tick 一天会被记 1440 次）。
-_tick_task: asyncio.Task[None] | None = None
 
 
 def _apply_info_reply(ctx: object, text: str) -> None:
@@ -361,32 +358,24 @@ def register_info_handler(ctx: object) -> None:
         ctx.log.info("捕获 /info 回复: %s", text[:200])
 
 
-async def _tick_loop(ctx: object) -> None:
-    """常驻低频 tick 循环（ctx.create_task，不计平台活跃度）。"""
-    while True:
-        await asyncio.sleep(_TICK_SECONDS)
+def start_trigger(ctx: object) -> None:
+    """注册低频触发调度，空 tick 不计业务次数。"""
+    global _round_task
+    _round_task = None
+
+    async def _tick() -> None:
         try:
             await _trigger_tick(ctx)
-        except asyncio.CancelledError:
-            raise
         except Exception as e:
             ctx.log.error("触发 tick 异常: %r", e)
 
-
-def start_trigger(ctx: object) -> None:
-    """启动低频触发检查循环（v2.1.13 起用 ctx.create_task，不注册 ctx.schedule）。"""
-    global _round_task, _tick_task
-    _round_task = None
-    _tick_task = ctx.create_task(_tick_loop(ctx), name="天空答题触发 tick")
-    ctx.log.info("触发状态机已启动（低频循环，每 %ds 检查一次）", _TICK_SECONDS)
+    ctx.schedule_interval("天空答题触发 tick", _tick, seconds=_TICK_SECONDS)
+    ctx.log.info("触发状态机已启动（低频调度，每 %ds 检查一次）", _TICK_SECONDS)
 
 
 def stop_trigger(ctx: object) -> None:
-    """卸载插件时取消 tick 循环与正在运行的整轮任务。"""
-    global _round_task, _tick_task
+    """卸载时取消整轮任务；tick 调度由平台清理。"""
+    global _round_task
     if _round_task and not _round_task.done():
         _round_task.cancel()
     _round_task = None
-    if _tick_task and not _tick_task.done():
-        _tick_task.cancel()
-    _tick_task = None

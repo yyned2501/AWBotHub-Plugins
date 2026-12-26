@@ -34,7 +34,8 @@ from .games import hdsky_auth, kv_facade
 __plugin__ = {
     "name": "天空游戏",
     "id": "skyGame",
-    "version": "1.32.0",
+    "version": "1.32.1",
+    "min_platform_version": "2.0.5.3",
     "author": "Yy",
     "description": "天空系列游戏统一入口：炸金花/养马/十点半自动参与、幸运轮盘免费抽奖、刮刮乐掉落兜底。",
     "icon": "https://raw.githubusercontent.com/yyned2501/AWBotHub-Plugins/main/icons/skyGame.svg",
@@ -722,6 +723,9 @@ __plugin__ = {
         },
     },
     "changelog": (
+        "v1.32.1 适配平台 2.0.5.3：恢复十点半/刮奖/轮盘/掉落守卫平台调度，空轮询不计次。\n"
+        "- 养马/炸金花/Cookie 看门狗每轮独立受控执行，等待置于治理范围外。\n"
+        "- 门户实际业务动作逐次上报结果，状态与附带通知不重复计数。\n"
         "v1.32.0 轮询改 ctx.create_task 循环（games/ticker.py 统一）：平台活跃度按"
         "ctx.schedule 每次回调计 1 次，十点半 5 秒轮询一天被记 2 万次；改后与养马/炸金花"
         "一致，轮询不再计入活跃度（十点半/刮奖兜底/幸运轮盘/掉落守卫四处）。\n"

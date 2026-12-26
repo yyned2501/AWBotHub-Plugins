@@ -243,4 +243,4 @@ async def _notify_game_result(
     total_stats = load_total_stats(ctx.kv)
     day_stats = load_day_stats(ctx.kv, datetime.date.today().isoformat())
     notification = _game_result_notification(game_data, hand, hand_type, delta, total_stats, day_stats)
-    await ctx.notify(notification)
+    await ctx.notify(notification, count_activity=False)

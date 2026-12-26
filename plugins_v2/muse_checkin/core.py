@@ -110,6 +110,10 @@ def _muse_spawn(ctx: Any, coro: Coroutine[Any, Any, None], name: str) -> None:
 
 async def _muse_finish(ctx: Any, result: dict[str, Any]) -> None:
     """先落盘完成状态和历史，再回填表单与通知；调用方持有状态锁。"""
+    state = await ctx.kv.get("state", {})
+    if state.get("phase") == "await_result" and "今天已经签到过了" not in result["message"]:
+        if hasattr(ctx, "record_activity"):
+            ctx.record_activity(success=bool(result["ok"]))
     now = datetime.now()
     stamp = now.strftime("%Y-%m-%d %H:%M:%S")
     await ctx.kv.set("state", {})
@@ -130,7 +134,8 @@ async def _muse_finish(ctx: Any, result: dict[str, Any]) -> None:
     ctx.log.info("Muse 签到：%s", display)
     if ctx.config.get("notify", True):
         try:
-            await ctx.notify(display, level=result["level"], category="Muse 签到")
+            # 结果跨消息回调到达；按钮业务已上报，结果通知不再计数。
+            await ctx.notify(display, level=result["level"], category="Muse 签到", count_activity=False)
         except Exception as exc:  # 通知失败不能撤销已经持久化的签到结果
             ctx.log.warning("Muse 签到结果通知失败：%r", exc)
 

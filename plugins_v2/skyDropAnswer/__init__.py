@@ -27,12 +27,16 @@ from . import trigger as trigger_mod
 __plugin__ = {
     "name": "天空答题",
     "id": "skyDropAnswer",
-    "version": "2.1.13",
+    "version": "2.1.14",
+    "min_platform_version": "2.0.5.3",
     "author": "Yy",
     "description": "天空答题奖励 + 每小时智能触发：模板管理/AI答题/自动触发掉落一体化。",
     "icon": "https://raw.githubusercontent.com/yyned2501/AWBotHub-Plugins/main/icons/skyDropAnswer.svg",
     "tags": ["答题", "AI 答题", "模板管理", "自动触发"],
     "changelog": (
+        "v2.1.14 适配平台 2.0.5.3：\n"
+        "- 恢复 60 秒触发调度与定时任务卡片，空 tick 不计业务次数\n"
+        "- 答题按钮提交按实际结果计次，附带通知不重复计数\n"
         "v2.1.13 触发 tick 改 ctx.create_task 循环（不再注册 ctx.schedule）：\n"
         "- 平台活跃度按 ctx.schedule 每次回调计 1 次，60 秒 tick 一天被记 1440 次（即使\n"
         "  trig_enabled=False 也在跑、也计数）；改后与 skyGame 一致，轮询不再计入活跃度，\n"

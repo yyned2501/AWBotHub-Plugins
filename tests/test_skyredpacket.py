@@ -276,7 +276,7 @@ async def test_handler_snatches_on_first_click() -> None:
     assert clicks == [(0, 1, 10)]
     assert len(ctx.notifications) == 1
     text, kwargs = ctx.notifications[0]
-    assert kwargs == {"level": "success", "category": "已抢"}
+    assert kwargs == {"level": "success", "category": "已抢", "count_activity": False}
     assert "抢到了" in text
 
 
@@ -376,5 +376,5 @@ async def test_handler_gives_up_on_ended_packet() -> None:
 
     await ctx.handlers[0](_Event(Ended()))
     text, kwargs = ctx.notifications[0]
-    assert kwargs == {"level": "warning", "category": "已结束"}
+    assert kwargs == {"level": "warning", "category": "已结束", "count_activity": False}
     assert "已结束" in text

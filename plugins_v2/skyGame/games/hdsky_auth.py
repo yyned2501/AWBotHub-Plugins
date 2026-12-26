@@ -19,10 +19,12 @@ import html as html_lib
 import os
 import re
 import time
+from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
 
+from . import ticker
 from .hdsky import DEFAULT_BASE_URL, DEFAULT_COOKIE_FILE, make_client, portal_host, read_portal_session, resolve_proxy
 
 # 不设默认值：门户登录用「UID + hdsky.me 站内信验证码」认身份，
@@ -134,9 +136,7 @@ class CookieRenewer:
                 self._on_fail(str(e))
                 return False
             except httpx.ConnectError as e:
-                self._on_fail(
-                    f"门户/PT 站连不上（{e}）；直连被站方拒时请在「全局设置 → 出站代理」填代理地址"
-                )
+                self._on_fail(f"门户/PT 站连不上（{e}）；直连被站方拒时请在「全局设置 → 出站代理」填代理地址")
                 return False
             except Exception as e:  # 最外层边界：收敛一切异常为失败通知
                 self._on_fail(f"意外异常: {e!r}")
@@ -156,7 +156,7 @@ class CookieRenewer:
 
     async def _notify(self, msg: str, level: str = "info") -> None:
         if self._ctx.config.get("auth_notify", True):
-            await self._ctx.notify(f"🔑 {msg}", level=level)
+            await self._ctx.notify(f"🔑 {msg}", level=level, count_activity=False)
 
     async def _do_renew(self) -> None:
         """续期主流程：先复用平台同步的门户会话，拿不到则用 PT 站 Cookie 自动登录。"""
@@ -319,8 +319,14 @@ def renewer_for(ctx: Any) -> CookieRenewer:
 
 
 async def _watchdog(ctx: Any) -> None:
+    """保留体检状态，通过统一驱动逐轮执行治理。"""
+    await ticker._run_polls(ctx, _watchdog_rounds(ctx))
+
+
+async def _watchdog_rounds(ctx: Any) -> AsyncIterator[float]:
     """定期体检：会话失效则主动续期（覆盖两个游戏都停用的空窗）。"""
     renewer = renewer_for(ctx)
+
     while True:
         try:
             cfg = ctx.config
@@ -336,12 +342,12 @@ async def _watchdog(ctx: Any) -> None:
                 if not alive:
                     ctx.log.info("体检发现门户会话失效，触发续期")
                     await renewer.renew()
-            await asyncio.sleep(interval)
+            yield interval
         except asyncio.CancelledError:
             raise
         except Exception as e:
             ctx.log.error("Cookie 看门狗异常: %r", e)
-            await asyncio.sleep(60)
+            yield 60
 
 
 def start(ctx: Any) -> None:

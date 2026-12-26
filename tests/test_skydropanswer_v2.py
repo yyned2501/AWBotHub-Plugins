@@ -110,6 +110,9 @@ class _V2Ctx:
     def schedule(self, fn: Any, *_args: Any, **_kwargs: Any) -> None:
         self.scheduled.append(fn)
 
+    def schedule_interval(self, name: str, fn: Any, **kwargs: Any) -> None:
+        self.scheduled.append((name, fn, kwargs))
+
     def create_task(self, coro: Any, *_args: Any, **_kwargs: Any) -> Any:
         return asyncio.ensure_future(coro)
 
@@ -283,15 +286,17 @@ async def test_setup_survives_v2_runtime(tmp_path: Path) -> None:
     await skyDropAnswer.teardown(ctx)
 
 
-async def test_start_trigger_uses_create_task_not_schedule() -> None:
-    """v2.1.13：触发 tick 改 ctx.create_task 循环，不再注册 ctx.schedule（不计平台活跃度）。"""
+async def test_start_trigger_registers_platform_schedule() -> None:
+    """2.0.5.3 空 tick 不计次，恢复任务卡片可见。"""
     ctx = _V2Ctx(config={"trig_enabled": False})
     trigger_mod.start_trigger(ctx)
-    assert ctx.scheduled == []  # 不再注册 schedule
-    assert trigger_mod._tick_task is not None
+    assert len(ctx.scheduled) == 1
+    name, callback, kwargs = ctx.scheduled[0]
+    assert name == "天空答题触发 tick"
+    assert kwargs == {"seconds": 60}
+    ctx.kv = _SyncKV()
+    await callback()
     trigger_mod.stop_trigger(ctx)
-    await asyncio.sleep(0)
-    assert trigger_mod._tick_task is None
 
 
 async def test_reward_handler_filters_counts_and_clicks() -> None:

@@ -1,48 +1,14 @@
-# -*- coding: utf-8 -*-
-"""轮询循环：统一用 ctx.create_task，不用 ctx.schedule。
-
-平台「活跃度」统计按 ctx.schedule 的每次回调计 1 次（实测：skyDropAnswer 60s
-tick → 60/h 精确相等；skyGame 846/h = 十点半 656 + 刮奖兜底 60 + 轮盘 60 +
-掉落守卫 60），十点半 5 秒一轮询一天就记 2 万次。养马/炸金花本来就用
-ctx.create_task 循环，不计活跃度；四个轮询统一走这里（v1.32.0）。
-
-任务由 ctx.create_task 创建，平台停用/重载时随插件任务取消；stop() 也显式取消，
-避免重复 start 出现双份轮询。
-"""
+"""轮询薄调度封装：平台展示任务，空回调不计业务次数。"""
 
 from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import AsyncIterator
+from contextlib import aclosing
 
-_loops: dict[str, object] = {}
 _fns: dict[str, object] = {}
 _specs: dict[str, dict[str, object]] = {}
-
-
-def _next_delay(interval: float, align_minutes: int | None) -> float:
-    """下一次执行前等多久：cron 模式对齐整分钟边界，否则用固定间隔。"""
-    if align_minutes:
-        period = align_minutes * 60
-        return max(1.0, period - (time.time() % period))
-    return max(0.5, interval)
-
-
-async def _run(
-    ctx: object,
-    fn: object,
-    interval: float,
-    align_minutes: int | None,
-    name: str,
-) -> None:
-    while True:
-        await asyncio.sleep(_next_delay(interval, align_minutes))
-        try:
-            await fn()  # type: ignore[misc]
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:  # noqa: BLE001 - 单轮异常不拖垮循环
-            ctx.log.error("%s 轮询异常: %r", name, e)
 
 
 def start(
@@ -54,20 +20,35 @@ def start(
     align_minutes: int | None = None,
     name: str = "",
 ) -> None:
-    """启动（或重启）名为 key 的后台轮询循环。"""
-    stop(ctx, key)
+    """注册平台 interval/cron；停用和重载时由平台移除调度。"""
     label = name or key
     _fns[key] = fn
     _specs[key] = {"interval": interval, "align_minutes": align_minutes, "name": label}
-    _loops[key] = ctx.create_task(  # type: ignore[attr-defined]
-        _run(ctx, fn, interval, align_minutes, label), name=label
-    )
+    if align_minutes:
+        if 60 % align_minutes:
+
+            async def _aligned_tick() -> None:
+                """非整除小时的周期沿用 Unix 时间对齐，不在小时边界重置。"""
+                if int(time.time() // 60) % align_minutes == 0:
+                    await fn()
+
+            ctx.schedule_cron(label, _aligned_tick, minute="*", second=0)
+            return
+        minute = 0 if align_minutes == 60 else f"*/{align_minutes}"
+        ctx.schedule_cron(label, fn, minute=minute, second=0)
+    else:
+        ctx.schedule_interval(label, fn, seconds=max(0.5, interval))
 
 
 def stop(ctx: object, key: str) -> None:
-    """取消名为 key 的循环（不存在时静默）。"""
-    task = _loops.pop(key, None)
+    """释放本地登记；平台生命周期负责取消任务。"""
     _fns.pop(key, None)
     _specs.pop(key, None)
-    if task is not None and not task.done():  # type: ignore[union-attr]
-        task.cancel()  # type: ignore[union-attr]
+
+
+async def _run_polls(ctx: object, rounds: AsyncIterator[float]) -> None:
+    """每轮单独受控执行；生成器保留连接和跨轮状态，等待在 execute 外。"""
+    async with aclosing(rounds):
+        while True:
+            delay = await ctx.execute("poll", lambda: anext(rounds))
+            await asyncio.sleep(delay)

@@ -73,7 +73,7 @@ import re
 from time import time
 
 from . import ai_review, drop_guard, hdsky_auth, ticker
-from .hdsky import HdskyClient, request_key, resolve_proxy
+from .hdsky import HdskyClient, _business_post, request_key, resolve_proxy
 
 _TARGET = 10.5
 _STATE_PATH = "/api/portal/tenhalf"
@@ -1046,7 +1046,7 @@ def _mark_settled(ctx: object, rid_no: int) -> None:
 async def _safe_notify(ctx: object, message: str, **kwargs: object) -> None:
     """通知失败只记日志不抛出：断网窗口通知渠道不可用时，避免异常冒泡到调度层触发降级。"""
     try:
-        await ctx.notify(message, **kwargs)
+        await ctx.notify(message, count_activity=False, **kwargs)
     except Exception as e:
         ctx.log.warning("十点半通知发送失败（渠道暂不可用）: %r", e)
 
@@ -1168,9 +1168,7 @@ async def _handle_settlement(ctx: object, cfg: dict, game: dict) -> None:
         marker = _LAST_DEALER_ROUND_KEY
         if rid_no == _round_no(seen) or rid_no < _round_no(ctx.kv.get(marker, "")):
             return
-    elif 0 <= rid_no <= max(
-        _round_no(seen), _round_no(ctx.kv.get(_LAST_DEALER_ROUND_KEY, ""))
-    ):
+    elif 0 <= rid_no <= max(_round_no(seen), _round_no(ctx.kv.get(_LAST_DEALER_ROUND_KEY, ""))):
         # 补扫可能已把标记推到更后的局号，滞后一局的 lastResult 不能把标记回退重记
         # （线上曾因此每轮轮询把同一局重复入账，单局最多记了 6 次，v1.31.9）
         return
@@ -1259,7 +1257,9 @@ async def _try_join(ctx: object, cfg: dict, client: HdskyClient, game: dict, lim
     """报名下注。失败后本局不再重试（避免每轮轮询撞同一个拒绝）。"""
     rid = game.get("roundId")
     amount = _join_amount(cfg, game, limits)
-    r = await client.post(_ACTION_PATH, {"action": "join", "amount": amount, "requestKey": request_key()})
+    r = await _business_post(
+        ctx, client, _ACTION_PATH, {"action": "join", "amount": amount, "requestKey": request_key()}
+    )
     ok, msg = _portal_action_result(r)
     if ok:
         ctx.kv.set(_JOINED_ROUND_KEY, str(rid))  # 记录报名局号，供结算补扫定位
@@ -1339,7 +1339,7 @@ async def _maybe_start_dealer(ctx: object, cfg: dict, client: HdskyClient, game:
     hi = _int_or(limits.get("maxAmount"), 10000) or 10000
     amount_cfg = _int_or(cfg.get("tenhalf_auto_dealer_amount") or 100)
     amount = max(lo, min(amount_cfg if amount_cfg is not None else 100, hi))
-    response = await client.post(_START_PATH, {"amount": amount, "requestKey": request_key()})
+    response = await _business_post(ctx, client, _START_PATH, {"amount": amount, "requestKey": request_key()})
     ok, msg = _portal_action_result(response, include_transport_error=True)
     if ok:
         # 空闲快照可能指向别人的上一局，只用比快照及已结算局更新的回包局号。
@@ -1385,7 +1385,7 @@ async def _submit_action(
     if ctx.kv.get(_LAST_ACTION_KEY, "") == sig:
         ctx.log.debug("十点半决策未变化（%s），不重复提交", sig)
         return False
-    r = await client.post(_ACTION_PATH, {"action": action, "requestKey": request_key()})
+    r = await _business_post(ctx, client, _ACTION_PATH, {"action": action, "requestKey": request_key()})
     ok, msg = _portal_action_result(r)
     if not ok:
         ctx.log.warning("十点半 %s 失败 #%s: %s", action, rid, msg)

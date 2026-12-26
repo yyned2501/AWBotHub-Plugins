@@ -74,7 +74,7 @@ async def send_report(ctx: object, cfg: dict, result: dict) -> None:
     try:
         text = build_report(ctx, result)
         ctx.log.info("📊 每日战况 %s", text.replace("\n", " ｜ ")[:600])
-        await ctx.notify(text, level="info", category="每日战况")
+        await ctx.notify(text, level="info", category="每日战况", count_activity=False)
     except Exception as exc:  # 汇总或渠道异常不能让抽奖重试
         ctx.log.warning("每日战况汇总推送失败: %r", exc)
     if bool(cfg.get("scratch_stats_enabled", True)):

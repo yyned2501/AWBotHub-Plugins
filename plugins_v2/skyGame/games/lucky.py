@@ -62,9 +62,17 @@ async def draw_free_spins(ctx: object, cfg: dict, client: HdskyClient) -> bool:
     if free <= 0:
         ctx.log.info("幸运轮盘：今日无免费抽奖次数，跳过")
         return True  # 无次数也算处理完，记日期避免当天反复查询
-    resp = await client.post(_SPIN_PATH, {"count": free, "requestKey": request_key()})
+    try:
+        resp = await client.post(_SPIN_PATH, {"count": free, "requestKey": request_key()})
+    except Exception:
+        if hasattr(ctx, "record_activity"):
+            ctx.record_activity(success=False)
+        raise
     result = resp.get("result") if isinstance(resp, dict) else None
-    if not resp.get("ok") or not isinstance(result, dict) or not result.get("ok"):
+    success = bool(resp.get("ok") and isinstance(result, dict) and result.get("ok"))
+    if hasattr(ctx, "record_activity"):
+        ctx.record_activity(success=success)
+    if not success:
         err = (result or {}).get("message") or resp.get("_error") or "未知错误"
         ctx.log.warning("幸运轮盘抽奖失败: %s", err)
         return False

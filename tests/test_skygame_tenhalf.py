@@ -139,6 +139,9 @@ class _FakeCtx:
     def schedule(self, fn: object, mode: str, **kwargs: object) -> None:
         self.schedules.append((fn, mode, dict(kwargs)))
 
+    def schedule_interval(self, name: str, fn: object, **kwargs: object) -> None:
+        self.schedules.append((fn, "interval", dict(kwargs)))
+
     def create_task(self, coro: object, name: str = "") -> object:
         """ticker 的后台循环走 ctx.create_task（不注册 ctx.schedule，不计平台活跃度）。"""
         self.tasks.append((name, coro))
@@ -215,12 +218,13 @@ _FAIL = {"ok": True, "result": {"ok": False, "message": "银元不足"}}
 
 
 def test_start_registers_zero_arg_tick() -> None:
-    """轮询走 ctx.create_task 循环（v1.32.0：不用 ctx.schedule，平台活跃度按 tick 计次）；回调零参。"""
+    """2.0.5.3 恢复平台调度，回调零参。"""
     ctx = _FakeCtx()
     ctx.config = {"tenhalf_poll_interval": 5}
     start(ctx)
-    assert ctx.schedules == []  # 不再注册 schedule
-    assert [name for name, _ in ctx.tasks] == ["天空游戏十点半"]
+    assert len(ctx.schedules) == 1
+    assert ctx.schedules[0][1:] == ("interval", {"seconds": 5})
+    assert ctx.tasks == []
     assert ticker._specs["tenhalf"]["interval"] == 5
     fn = ticker._fns["tenhalf"]
     assert len(inspect.signature(fn).parameters) == 0

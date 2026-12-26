@@ -176,6 +176,6 @@ async def _push(ctx: object, cfg: dict, label: str, text: str) -> None:
 async def _notify(ctx: object, label: str, message: str) -> None:
     """走通知中心（默认管理员私聊）发送；失败只记日志不冒泡。"""
     try:
-        await ctx.notify(message, category=label)
+        await ctx.notify(message, category=label, count_activity=False)
     except Exception as e:
         ctx.log.warning("AI 评价通知发送失败（渠道暂不可用）: %r", e)

@@ -504,9 +504,11 @@ def _browser_checkin_action(page: Any, user_id: str) -> dict[str, Any]:
                 const response = await fetch(path, { credentials: 'include', headers, ...options });
                 try { return await response.json(); } catch { return {}; }
             };
-            const status = await request('/api/user/checkin');
             let checkin = null;
+            try {
+            const status = await request('/api/user/checkin');
             if (status?.success && status?.data?.enabled !== false && !status?.data?.stats?.checked_in_today) {
+                checkin = { success: false };
                 checkin = await request('/api/user/checkin', {
                     method: 'POST',
                     headers: { ...headers, 'Content-Type': 'application/json' },
@@ -518,6 +520,9 @@ def _browser_checkin_action(page: Any, user_id: str) -> dict[str, Any]:
                 .then(response => response.json())
                 .catch(() => ({}));
             return { status, checkin, self, quota };
+            } catch (error) {
+                return { checkin, error: String(error) };
+            }
         }""",
         {"userId": user_id},
     )
@@ -541,6 +546,11 @@ async def _checkin_with_browser(ctx: Any, session: dict[str, str]) -> dict[str, 
     payload = payload if isinstance(payload, dict) else {}
     status_data = payload.get("status") if isinstance(payload.get("status"), dict) else {}
     checkin_data = payload.get("checkin") if isinstance(payload.get("checkin"), dict) else {}
+    if payload.get("checkin") is not None and "已签到" not in str(checkin_data.get("message") or ""):
+        if hasattr(ctx, "record_activity"):
+            ctx.record_activity(success=bool(checkin_data.get("success")))
+    if payload.get("error"):
+        raise RuntimeError(str(payload["error"]))
     self_data = payload.get("self") if isinstance(payload.get("self"), dict) else {}
     quota_data = payload.get("quota") if isinstance(payload.get("quota"), dict) else {}
     unit_data = quota_data.get("data") if isinstance(quota_data.get("data"), dict) else {}
@@ -596,6 +606,7 @@ async def _checkin_with_browser(ctx: Any, session: dict[str, str]) -> dict[str, 
 async def _checkin_one(
     client: httpx.AsyncClient,
     user_id: str,
+    ctx: Any = None,
 ) -> dict[str, Any]:
     """单账号签到：查状态 → 未签到才 POST → 读剩余额度。客户端须已带 session Cookie。
 
@@ -633,8 +644,15 @@ async def _checkin_one(
             item = {"ok": True, "already": True, "message": f"今日已签到{suffix}"}
             already = True
     if not already:
-        checkin_resp = await client.post("/api/user/checkin", headers=headers, json={})
+        try:
+            checkin_resp = await client.post("/api/user/checkin", headers=headers, json={})
+        except httpx.HTTPError:
+            if hasattr(ctx, "record_activity"):
+                ctx.record_activity(success=False)
+            raise
         checkin_data = _safe_json(checkin_resp)
+        if "已签到" not in str(checkin_data.get("message") or "") and hasattr(ctx, "record_activity"):
+            ctx.record_activity(success=bool(checkin_data.get("success")))
         if checkin_data.get("success"):
             awarded = (checkin_data.get("data") or {}).get("quota_awarded")
             if isinstance(awarded, (int, float)):
@@ -699,7 +717,7 @@ async def _run(
                             timeout=REQUEST_TIMEOUT,
                             headers={"Cookie": session["cookie"]},
                         ) as client:
-                            item = await _checkin_one(client, session["user_id"])
+                            item = await _checkin_one(client, session["user_id"], ctx)
                     except httpx.HTTPError as exc:
                         ctx.log.warning("[签到][%s] REST 请求失败，改用浏览器同源接口：%r", masked, exc)
                         item = await _checkin_with_browser(ctx, session)
@@ -752,7 +770,7 @@ async def _run(
         if ctx.config.get("notify", True):
             try:
                 level = "success" if result["ok"] else ("warning" if result.get("partial") else "error")
-                await ctx.notify(result["message"], level=level, category="JUAI 签到")
+                await ctx.notify(result["message"], level=level, category="JUAI 签到", count_activity=False)
             except Exception as exc:  # noqa: BLE001 - 通知失败不改变签到结果
                 ctx.log.warning("签到结果通知失败：%r", exc)
         ctx.log.info("%s", result["message"])

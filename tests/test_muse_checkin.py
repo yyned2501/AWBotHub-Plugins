@@ -43,11 +43,15 @@ class FakeCtx:
         self.tasks: list[asyncio.Task[Any]] = []
         self.sent: list[tuple[str, str]] = []
         self.notifications: list[tuple[str, dict[str, Any]]] = []
+        self.activities: list[bool] = []
         self.user = SimpleNamespace(send=self.fake_send)
         self.bot = None
 
     async def fake_send(self, target: str, text: str) -> None:
         self.sent.append((target, text))
+
+    def record_activity(self, success: bool = True) -> None:
+        self.activities.append(success)
 
     def on_message(self) -> Callable[..., Any]:
         def register(fn: Callable[..., Any]) -> Callable[..., Any]:
@@ -110,6 +114,7 @@ async def test_muse_checkin_end_to_end() -> None:
     try:
         await core._start_checkin(ctx, "定时")
         assert ctx.sent == [("@MusePromoteBot", "/start")]
+        assert ctx.activities == []
         menu = FakeMessage(
             "👋 欢迎使用 MusePromote 助力机器人", [["🚀 提交邀请码助力"], ["👥 邀请好友", "📅 每日签到"]]
         )
@@ -123,10 +128,13 @@ async def test_muse_checkin_end_to_end() -> None:
         assert done["result"]["streak"] == 1
         assert done["result"]["remaining"] == 0
         assert ctx.kv.data["history"][-1]["ok"] is True
-        assert ctx.notifications[-1][1] == {"level": "success", "category": "Muse 签到"}
+        assert ctx.notifications[-1][1] == {"level": "success", "category": "Muse 签到", "count_activity": False}
         assert text in ctx.config["last_result"]
         assert text in ctx.config["checkin_history"]
         assert ctx.kv.data["state"] == {}
+        assert ctx.activities == [True]
+        await ctx.edited_handlers[0](SimpleNamespace(message=FakeMessage(text, [["🔙 主菜单"]]), is_private=True))
+        assert ctx.activities == [True]
     finally:
         await core.teardown(ctx)
 
@@ -281,6 +289,7 @@ async def test_muse_done_skips_ticks_but_not_manual(muse_ctx: Any, already: bool
     await ctx.handlers[0](object(), FakeMessage(text, [["主菜单"]]))
     assert ctx.kv.data["done"]["result"]["ok"] is True
     assert ctx.notifications[-1][1]["level"] == ("warning" if already else "success")
+    assert ctx.activities == ([] if already else [True])
     await ctx.crons[0][1]()
     await core._start_checkin(ctx, "定时")
     assert len(ctx.sent) == 1
@@ -406,6 +415,7 @@ async def test_muse_click_failure(muse_ctx: Any) -> None:
     await ctx.handlers[0](object(), msg)
     assert ctx.kv.data["state"] == {}
     assert "按钮过期" in ctx.config["last_result"]
+    assert ctx.activities == [False]
 
 
 async def test_muse_watchdog_not_blocked_by_click(muse_ctx: Any) -> None:
@@ -446,7 +456,7 @@ def test_muse_manifest_metadata_literal_and_icon() -> None:
     meta = plugin.__plugin__
     for key in ("name", "version", "author", "description", "icon", "tags", "scope", "plugin_api_version"):
         assert entry[key] == meta[key]
-    assert meta["id"] == "muse_checkin" and meta["scope"] == "user" and meta["version"] == "1.0.1"
+    assert meta["id"] == "muse_checkin" and meta["scope"] == "user" and meta["version"] == "1.0.2"
     assert meta["default_enabled"] is False and not meta.get("requirements")
     assert "render_mode" not in meta
     schema = meta["config_schema"]

@@ -168,7 +168,7 @@ async def _alert(ctx: object, kind: str, message: str) -> None:
         return
     ctx.kv.set(key, now)
     try:
-        await ctx.notify(message, level="warning", category="掉落守卫")
+        await ctx.notify(message, level="warning", category="掉落守卫", count_activity=False)
     except Exception as exc:
         ctx.log.warning("掉落守卫告警发送失败（渠道暂不可用）: %r", exc)
 
@@ -208,7 +208,9 @@ async def _send_info(ctx: object) -> bool:
     if not sent:
         ctx.log.warning(
             "掉落守卫 /info 发送失败: target=%s senders=%s last_err=%r",
-            target, [label for label, _ in senders], last_err,
+            target,
+            [label for label, _ in senders],
+            last_err,
         )
         await _alert(ctx, "send_fail", "掉落守卫 /info 发送失败：无可用发送通道或全部发送失败，请检查账号连接")
         return False
@@ -271,14 +273,10 @@ def start(ctx: object) -> None:
         if is_private is None and chat_type and "PRIVATE" not in chat_type.upper():
             return
         sender = (
-            getattr(message, "sender", None)
-            or getattr(event, "sender", None)
-            or getattr(message, "from_user", None)
+            getattr(message, "sender", None) or getattr(event, "sender", None) or getattr(message, "from_user", None)
         )
         sender_id = getattr(sender, "id", None) or getattr(sender, "user_id", None)
-        sender_username = str(
-            getattr(sender, "username", "") if sender is not None else ""
-        ).lstrip("@").casefold()
+        sender_username = str(getattr(sender, "username", "") if sender is not None else "").lstrip("@").casefold()
         if not any(
             (isinstance(bot_id, int) and sender_id == bot_id)
             or (isinstance(bot_id, str) and sender_username == bot_id.lstrip("@").casefold())

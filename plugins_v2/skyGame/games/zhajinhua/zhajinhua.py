@@ -23,10 +23,11 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import AsyncIterator
 from typing import Any
 
-from .. import ai_review, drop_guard, hdsky_auth
-from ..hdsky import HdskyClient, resolve_proxy
+from .. import ai_review, drop_guard, hdsky_auth, ticker
+from ..hdsky import HdskyClient, _business_post, resolve_proxy
 from .zjh_hand import (
     _acquire_hand_after_peek,
     _extract_hand_value,
@@ -180,7 +181,7 @@ async def _request_fold(
     tracker: _RoundTracker,
 ) -> bool:
     """请求弃牌；需要双击时延后通知，确认完成后只通知一次。"""
-    result = await client.post("/api/portal/zhajinhua/action", {"action": "fold"})
+    result = await _business_post(ctx, client, "/api/portal/zhajinhua/action", {"action": "fold"})
     if not result.get("ok"):
         ctx.log.warning("弃牌请求失败: %s", result.get("error"))
         return False
@@ -210,7 +211,7 @@ async def _request_blind_fold(
     蒙牌弃牌通知存入 `tracker.pending_fold`，由 `_confirm_fold` 确认后推送。
     返回 True 表示弃牌已提交且正在等待确认（调用方置 fold_pending）。
     """
-    result = await client.post("/api/portal/zhajinhua/action", {"action": "fold"})
+    result = await _business_post(ctx, client, "/api/portal/zhajinhua/action", {"action": "fold"})
     if not result.get("ok"):
         ctx.log.warning("蒙牌弃牌请求失败: %s", result.get("error"))
         return False
@@ -245,7 +246,7 @@ async def _confirm_fold(
     失败时保留 `tracker.pending_fold`，由调用方按重试计数决定是否继续；
     成功或放弃时才清空，避免门户持续拒绝时每轮无限重发。
     """
-    result = await client.post("/api/portal/zhajinhua/action", {"action": "fold"})
+    result = await _business_post(ctx, client, "/api/portal/zhajinhua/action", {"action": "fold"})
     if not result.get("ok"):
         ctx.log.warning("确认弃牌失败: %s", result.get("error"))
         return False
@@ -328,7 +329,7 @@ async def _act_on_hand(
     if action in {"call", "raise", "open", "showdown"}:
         _record_self_threshold(game, tracker, "continue", ctx.log)
     ctx.log.info("执行动作[%s]：%s；服务端可用动作=%s", action, reason, actions)
-    result = await client.post("/api/portal/zhajinhua/action", {"action": action})
+    result = await _business_post(ctx, client, "/api/portal/zhajinhua/action", {"action": action})
     if not result.get("ok"):
         ctx.log.warning(
             "动作[%s]请求失败: %s；牌桌=%s phase=%r self=%s actions=%s",
@@ -458,6 +459,11 @@ def _terminal_action_or_fallback(blind_action: str | None, terminal_resent: int,
 
 
 async def _poll_loop(ctx: object) -> None:
+    """保留跨轮牌局状态，每轮单独治理，等待不占受控执行范围。"""
+    await ticker._run_polls(ctx, _poll_rounds(ctx))
+
+
+async def _poll_rounds(ctx: object) -> AsyncIterator[float]:
     """轮询牌局状态并执行操作。"""
     cfg = ctx.config
     interval = float(cfg.get("zjh_poll_interval", 2) or 2)
@@ -496,7 +502,7 @@ async def _poll_loop(ctx: object) -> None:
         while True:
             try:
                 if not cfg.get("zjh_enabled", True):
-                    await asyncio.sleep(interval)
+                    yield interval
                     continue
                 if drop_guard.paused(ctx) and not round_joined:
                     # 配额满且未入桌：宽限期过后停心跳（不访问门户），时段刷新后自动恢复；
@@ -505,7 +511,7 @@ async def _poll_loop(ctx: object) -> None:
                     if pause_idle_at is None:
                         pause_idle_at = mono
                     if mono - pause_idle_at > _PAUSE_IDLE_GRACE:
-                        await asyncio.sleep(interval)
+                        yield interval
                         continue
                 else:
                     pause_idle_at = None
@@ -525,7 +531,7 @@ async def _poll_loop(ctx: object) -> None:
                 if "_error" in game_data:
                     ctx.log.warning("API 请求失败: %s", game_data["_error"])
                     client.reset_csrf()
-                    await asyncio.sleep(interval)
+                    yield interval
                     continue
 
                 g = game_data.get("game", {})
@@ -640,7 +646,7 @@ async def _poll_loop(ctx: object) -> None:
                         ctx.log.debug("掉落配额已满，跳过炸金花牌桌 #%s 加入", rid)
                     else:
                         ctx.log.info("加入牌桌 #%s...", rid)
-                        r = await client.post("/api/portal/zhajinhua/join", {})
+                        r = await _business_post(ctx, client, "/api/portal/zhajinhua/join", {})
                         if r.get("ok"):
                             ctx.log.info("加入成功！")
                             if cfg.get("zjh_notify_join", True):
@@ -776,7 +782,9 @@ async def _poll_loop(ctx: object) -> None:
                                     blind_action,
                                 )
                             else:
-                                r = await client.post("/api/portal/zhajinhua/action", {"action": blind_action})
+                                r = await _business_post(
+                                    ctx, client, "/api/portal/zhajinhua/action", {"action": blind_action}
+                                )
                                 if r.get("ok"):
                                     tracker.last_terminal_action = blind_action
                                     turns_taken += 1
@@ -799,7 +807,7 @@ async def _poll_loop(ctx: object) -> None:
                                         )
                                     )
                         elif blind_action == "call":
-                            r = await client.post("/api/portal/zhajinhua/action", {"action": "call"})
+                            r = await _business_post(ctx, client, "/api/portal/zhajinhua/action", {"action": "call"})
                             if not r.get("ok"):
                                 ctx.log.warning("盲跟请求失败: %s, 重置CSRF", r.get("error"))
                                 client.reset_csrf()
@@ -838,7 +846,7 @@ async def _poll_loop(ctx: object) -> None:
                                     )
                                 )
                             _record_self_threshold(g, tracker, "peek", ctx.log)
-                            r = await client.post("/api/portal/zhajinhua/action", {"action": "peek"})
+                            r = await _business_post(ctx, client, "/api/portal/zhajinhua/action", {"action": "peek"})
                             if r.get("ok"):
                                 peek_game = r.get("game")
                                 if isinstance(peek_game, dict):
@@ -875,15 +883,15 @@ async def _poll_loop(ctx: object) -> None:
                 if phase == "waiting" and rid and not joined:
                     client.reset_csrf()
 
-                await asyncio.sleep(interval)
+                yield interval
 
             except asyncio.CancelledError:
                 raise
             except Exception as e:
                 ctx.log.error("轮询异常: %r", e)
                 if cfg.get("zjh_notify_error", True):
-                    await ctx.notify(f"⚠️ 炸金花轮询异常: {e}", level="warning")
-                await asyncio.sleep(interval * 2)
+                    await ctx.notify(f"⚠️ 炸金花轮询异常: {e}", level="warning", count_activity=False)
+                yield interval * 2
 
 
 def start(ctx: object) -> None:
