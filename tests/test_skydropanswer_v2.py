@@ -283,6 +283,17 @@ async def test_setup_survives_v2_runtime(tmp_path: Path) -> None:
     await skyDropAnswer.teardown(ctx)
 
 
+async def test_start_trigger_uses_create_task_not_schedule() -> None:
+    """v2.1.13：触发 tick 改 ctx.create_task 循环，不再注册 ctx.schedule（不计平台活跃度）。"""
+    ctx = _V2Ctx(config={"trig_enabled": False})
+    trigger_mod.start_trigger(ctx)
+    assert ctx.scheduled == []  # 不再注册 schedule
+    assert trigger_mod._tick_task is not None
+    trigger_mod.stop_trigger(ctx)
+    await asyncio.sleep(0)
+    assert trigger_mod._tick_task is None
+
+
 async def test_reward_handler_filters_counts_and_clicks() -> None:
     ctx = _HandlerCtx(config={"enable_reward_answer": True, "bot": str(BOT_ID), "use_ai_fallback": False})
     tpl = {

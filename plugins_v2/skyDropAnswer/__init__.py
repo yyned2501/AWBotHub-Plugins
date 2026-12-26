@@ -27,12 +27,16 @@ from . import trigger as trigger_mod
 __plugin__ = {
     "name": "天空答题",
     "id": "skyDropAnswer",
-    "version": "2.1.12",
+    "version": "2.1.13",
     "author": "Yy",
     "description": "天空答题奖励 + 每小时智能触发：模板管理/AI答题/自动触发掉落一体化。",
     "icon": "https://raw.githubusercontent.com/yyned2501/AWBotHub-Plugins/main/icons/skyDropAnswer.svg",
     "tags": ["答题", "AI 答题", "模板管理", "自动触发"],
     "changelog": (
+        "v2.1.13 触发 tick 改 ctx.create_task 循环（不再注册 ctx.schedule）：\n"
+        "- 平台活跃度按 ctx.schedule 每次回调计 1 次，60 秒 tick 一天被记 1440 次（即使\n"
+        "  trig_enabled=False 也在跑、也计数）；改后与 skyGame 一致，轮询不再计入活跃度，\n"
+        "  触发判定逻辑（时段/配额/next_round_at）不变；teardown 一并取消循环\n"
         "v2.1.12 修复：\n"
         "- 修复 2.1.11 一条题都答不上：该版靠「登记自己发过的群消息 id」判断归属，\n"
         "  而平台的消息处理器默认只推 incoming，自己发的消息根本进不来，\n"
