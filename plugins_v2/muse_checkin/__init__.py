@@ -10,11 +10,13 @@ from .core import teardown as _core_teardown
 __plugin__ = {
     "name": "Muse 自动签到",
     "id": "muse_checkin",
-    "version": "1.0.2",
+    "version": "1.0.3",
     "min_platform_version": "2.0.5.3",
     "author": "Yy",
     "description": "定时私聊 @MusePromoteBot 发 /start，自动点击主菜单「📅 每日签到」按钮并解析结果。",
     "changelog": (
+        "v1.0.3 更新：\n"
+        "- 支持英文菜单（📅 Daily Check-in）与英文结果文案，修复 bot 切英文后一直超时\n"
         "v1.0.2 更新：\n"
         "- 适配平台 2.0.5.3：实际签到按钮结果单独上报，已签到和结果通知不计数\n"
         "- /start 消息由平台自动统计，不额外手工上报\n"

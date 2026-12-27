@@ -41,27 +41,38 @@ async def _muse_click(message: Any, row: int, col: int) -> None:
         await message.click(row, col, **options)
 
 
+def _muse_already(text: str) -> bool:
+    """已签到文案（中英）：bot 语言会中英切换，必须双语识别。"""
+    lowered = text.casefold()
+    return "今天已经签到过了" in text or "already checked in" in lowered
+
+
+def _muse_has_menu_button(buttons: list[str]) -> bool:
+    return any("主菜单" in button or "menu" in button.casefold() for button in buttons)
+
+
 def _muse_result(text: str, buttons: list[list[str]], phase: str) -> dict[str, Any] | None:
     """按阶段解析已验证协议；不把补货等无关消息当成签到结果。"""
     flat = [button for row in buttons for button in row]
+    lowered = text.casefold()
     if phase == "await_menu":
-        if "请先加入" in text or any("我已加入" in button for button in flat):
+        if "请先加入" in text or "please join" in lowered or any("我已加入" in button for button in flat):
             return {"ok": False, "message": "需先加入官方社群（@MusePromote1 / @MusePromote2）", "level": "error"}
-        if "今天已经签到过了" in text:
+        if _muse_already(text):
             return {"ok": True, "message": text, "level": "warning"}
         return None
     if phase != "await_result":
         return None
-    if "签到成功" in text:
+    if "签到成功" in text or "check-in success" in lowered or "checked in successfully" in lowered:
         result: dict[str, Any] = {"ok": True, "message": text, "level": "success"}
         for key, pattern in (("streak", r"连续签到\s*(\d+)\s*天"), ("remaining", r"当前剩余\s*(\d+)\s*次机会")):
             match = re.search(pattern, text)
             if match:
                 result[key] = int(match[1])
         return result
-    if "今天已经签到过了" in text:
+    if _muse_already(text):
         return {"ok": True, "message": text, "level": "warning"}
-    if any("主菜单" in button for button in flat):
+    if _muse_has_menu_button(flat):
         return {"ok": False, "message": f"未知签到回复：{text[:200]}", "level": "error"}
     return None
 
@@ -111,7 +122,7 @@ def _muse_spawn(ctx: Any, coro: Coroutine[Any, Any, None], name: str) -> None:
 async def _muse_finish(ctx: Any, result: dict[str, Any]) -> None:
     """先落盘完成状态和历史，再回填表单与通知；调用方持有状态锁。"""
     state = await ctx.kv.get("state", {})
-    if state.get("phase") == "await_result" and "今天已经签到过了" not in result["message"]:
+    if state.get("phase") == "await_result" and not _muse_already(result["message"]):
         if hasattr(ctx, "record_activity"):
             ctx.record_activity(success=bool(result["ok"]))
     now = datetime.now()
@@ -224,7 +235,12 @@ async def setup(ctx: Any) -> None:
             text = str(getattr(message, "text", None) or getattr(message, "message", "") or "").strip()
             if phase == "await_menu":
                 cell = next(
-                    ((r, c) for r, row in enumerate(buttons) for c, label in enumerate(row) if "每日签到" in label),
+                    (
+                        (r, c)
+                        for r, row in enumerate(buttons)
+                        for c, label in enumerate(row)
+                        if "每日签到" in label or "daily check-in" in label.casefold()
+                    ),
                     None,
                 )
                 if cell is not None:

@@ -456,7 +456,7 @@ def test_muse_manifest_metadata_literal_and_icon() -> None:
     meta = plugin.__plugin__
     for key in ("name", "version", "author", "description", "icon", "tags", "scope", "plugin_api_version"):
         assert entry[key] == meta[key]
-    assert meta["id"] == "muse_checkin" and meta["scope"] == "user" and meta["version"] == "1.0.2"
+    assert meta["id"] == "muse_checkin" and meta["scope"] == "user" and meta["version"] == "1.0.3"
     assert meta["default_enabled"] is False and not meta.get("requirements")
     assert "render_mode" not in meta
     schema = meta["config_schema"]
@@ -506,3 +506,43 @@ async def test_muse_already_text_in_await_menu(muse_ctx: Any) -> None:
     await ctx.handlers[0](SimpleNamespace(message=msg, is_private=True))
     assert ctx.kv.data["state"] == {}
     assert ctx.kv.data["done"]["date"] == core.datetime.now().strftime("%Y-%m-%d")
+
+
+EN_MENU_ROWS = [
+    ["🚀 Submit Invite Code"],
+    ["📅 Daily Check-in"],
+    ["👥 Invite Friends"],
+    ["👥 Group Check-in"],
+    ["💰 Buy Chances"],
+]
+
+
+async def test_muse_english_menu_clicks_daily_checkin(muse_ctx: Any) -> None:
+    """bot 回英文菜单时点「📅 Daily Check-in」，不能被「👥 Group Check-in」抢匹配。"""
+    core, ctx = muse_ctx
+    await core._start_checkin(ctx, "定时")
+    menu = FakeMessage("👋 Welcome to MusePromote", EN_MENU_ROWS)
+    await ctx.handlers[0](SimpleNamespace(message=menu, is_private=True))
+    assert menu.clicks == [(1, 0)]
+    assert ctx.kv.data["state"]["phase"] == "await_result"
+    edited = FakeMessage("✅ Check-in successful! Streak 3 days, 1 chances left.", [["🔙 Main Menu"]])
+    await ctx.edited_handlers[0](SimpleNamespace(message=edited, is_private=True))
+    assert ctx.kv.data["state"] == {}
+    assert ctx.kv.data["done"]["date"] == core.datetime.now().strftime("%Y-%m-%d")
+    assert ctx.kv.data["done"]["result"]["level"] == "success"
+
+
+async def test_muse_english_already_and_gate(muse_ctx: Any) -> None:
+    core, ctx = muse_ctx
+    await core._start_checkin(ctx, "定时")
+    gate = FakeMessage("Please join the 2 official groups first", [["➕ Muse Promote"], ["✅ I have joined"]])
+    await ctx.handlers[0](SimpleNamespace(message=gate, is_private=True))
+    assert ctx.kv.data["state"] == {}
+    assert "官方社群" in ctx.config["last_result"]
+    await core._start_checkin(ctx, "手动")
+    menu = FakeMessage("👋 Welcome to MusePromote", EN_MENU_ROWS)
+    await ctx.handlers[0](SimpleNamespace(message=menu, is_private=True))
+    already = FakeMessage("You already checked in today, come back tomorrow 📅", [["🔙 Main Menu"]])
+    await ctx.edited_handlers[0](SimpleNamespace(message=already, is_private=True))
+    assert ctx.kv.data["state"] == {}
+    assert ctx.kv.data["done"]["result"]["level"] == "warning"
