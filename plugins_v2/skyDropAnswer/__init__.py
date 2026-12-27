@@ -27,13 +27,16 @@ from . import trigger as trigger_mod
 __plugin__ = {
     "name": "天空答题",
     "id": "skyDropAnswer",
-    "version": "2.1.14",
+    "version": "2.1.15",
     "min_platform_version": "2.0.5.3",
     "author": "Yy",
     "description": "天空答题奖励 + 每小时智能触发：模板管理/AI答题/自动触发掉落一体化。",
     "icon": "https://raw.githubusercontent.com/yyned2501/AWBotHub-Plugins/main/icons/skyDropAnswer.svg",
     "tags": ["答题", "AI 答题", "模板管理", "自动触发"],
     "changelog": (
+        "v2.1.15 适配调度规范：\n"
+        "- 自动触发任务使用稳定业务名称，关闭时不注册；未开启、缺少目标群或时段外不读写存储\n"
+        "- 自动触发开关改动需重载插件，私聊 /info 回复捕获保留\n"
         "v2.1.14 适配平台 2.0.5.3：\n"
         "- 恢复 60 秒触发调度与定时任务卡片，空 tick 不计业务次数\n"
         "- 答题按钮提交按实际结果计次，附带通知不重复计数\n"
@@ -180,7 +183,7 @@ __plugin__ = {
             "default": False,
             "label": "启用自动触发",
             "section": "自动触发",
-            "help": "在开启时段内定时触发；掉落目标自动从 /info 读取",
+            "help": "在开启时段内定时触发；掉落目标自动从 /info 读取。改动需重载插件生效",
             "order": 20,
         },
         "trig_start_min": {

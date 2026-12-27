@@ -279,15 +279,15 @@ async def setup(ctx: Any) -> None:
         minute = int(_muse_number(ctx.config.get("checkin_minute"), 7, 0, 59))
 
         def _make_tick() -> Any:
-            """每档独立闭包（与 juai_checkin 一致，避免平台按函数对象合并多档）。"""
+            """生成自动签到调度的零参回调。"""
 
             async def _tick() -> None:
                 await _muse_tick()
 
             return _tick
 
-        for hour in range(0, 24, interval):
-            ctx.schedule_cron(f"Muse 签到 {hour:02d}:{minute:02d}", _make_tick(), hour=hour, minute=minute)
+        ctx.schedule_cron("Muse 自动签到", _make_tick(), hour=f"*/{interval}", minute=minute)
+        ctx.log.info("已注册 Muse 自动签到：从零点起每 %s 小时的第 %s 分", interval, minute)
 
 
 async def teardown(ctx: Any) -> None:

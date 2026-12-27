@@ -900,7 +900,6 @@ async def setup(ctx: Any) -> None:
     if ctx.config.get("auto_checkin", True):
         interval = _bounded_int(ctx.config.get("checkin_interval_hours"), 6, 1, 12)
         minute = _bounded_int(ctx.config.get("checkin_minute"), 7, 0, 59)
-        firing_hours = list(range(0, 24, interval))
 
         def _make_tick() -> Any:
             async def _tick() -> None:
@@ -908,19 +907,11 @@ async def setup(ctx: Any) -> None:
 
             return _tick
 
-        for hour in firing_hours:
-            ctx.schedule_cron(
-                f"JUAI 签到 {hour:02d}:{minute:02d}",
-                _make_tick(),
-                hour=hour,
-                minute=minute,
-            )
-        hours_text = "/".join(f"{h:02d}" for h in firing_hours)
+        ctx.schedule_cron("JUAI 自动签到", _make_tick(), hour=f"*/{interval}", minute=minute)
         ctx.log.info(
-            "已注册分档重试签到：每天 %s 的第 %s 分（间隔 %s 小时），已成功账号自动跳过",
-            hours_text,
-            minute,
+            "已注册 JUAI 自动签到：从零点起每 %s 小时的第 %s 分，已成功账号自动跳过",
             interval,
+            minute,
         )
     else:
         ctx.log.info("自动签到未启用，仅保留手动签到")

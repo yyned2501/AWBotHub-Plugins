@@ -5,10 +5,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import inspect
 import json
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -276,23 +278,82 @@ async def test_daily_report_prune_failure_does_not_fail_draw(monkeypatch: pytest
 # ── 调度接线 ──
 
 
-def test_start_registers_zero_arg_tick() -> None:
+@pytest.mark.parametrize(
+    "draw_time,hour,minute", [("23:50", 23, 50), ("07:12", 7, 12), ("00:00", 0, 0), ("bad", 23, 50)]
+)
+def test_start_registers_zero_arg_tick(draw_time: str, hour: int, minute: int) -> None:
     ctx = _FakeCtx()
-    ctx.config = {}
+    ctx.config = {"lucky_draw_time": draw_time}
+    ctx.schedule_cron = Mock()
     lucky.start(ctx)
 
-    assert len(ctx.schedules) == 1
-    assert ctx.schedules[0][1:] == ("interval", {"seconds": 60})
+    ctx.schedule_cron.assert_called_once_with(
+        "天空游戏幸运轮盘", ticker._fns["lucky"], hour=hour, minute=minute, second=0
+    )
+    assert ctx.schedules == []
     assert ctx.tasks == []
-    assert ticker._specs["lucky"]["interval"] == lucky._TICK_SECONDS
+    assert ticker._specs["lucky"]["cron_hour"] == hour
+    assert ticker._specs["lucky"]["cron_minute"] == minute
     assert inspect.signature(ticker._fns["lucky"]).parameters == {}  # 零参调用
 
 
 def test_start_skips_schedule_when_disabled() -> None:
     ctx = _FakeCtx()
     ctx.config = {"lucky_enabled": False}
+    ticker.stop(ctx, "lucky")
 
     lucky.start(ctx)
 
     assert ctx.schedules == []
     assert ctx.tasks == []
+    assert "lucky" not in ticker._specs
+
+
+@pytest.mark.parametrize("outcomes,attempts", [([False, False, False], 3), ([False, True], 2), ([True], 1)])
+async def test_daily_draw_retries_are_bounded(
+    monkeypatch: pytest.MonkeyPatch, outcomes: list[bool], attempts: int
+) -> None:
+    ctx = _FakeCtx()
+    ctx.config = {}
+    ctx.schedule_cron = Mock()
+    callback = AsyncMock(side_effect=outcomes)
+    sleep = AsyncMock()
+    monkeypatch.setattr(lucky, "_lucky_tick", callback)
+    monkeypatch.setattr(lucky.asyncio, "sleep", sleep)
+    lucky.start(ctx)
+    await ticker._fns["lucky"]()
+    assert callback.await_count == attempts
+    assert sleep.await_args_list == [((30,),)] * (attempts - 1)
+    warnings = [msg for level, msg in ctx.log.records if level == "WARNING"]
+    assert len(warnings) == (1 if not outcomes[-1] else 0)
+    assert ctx.notifications == []
+
+
+async def test_daily_draw_retries_exceptions(monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx = _FakeCtx()
+    ctx.config = {}
+    ctx.schedule_cron = Mock()
+    callback = AsyncMock(side_effect=[OSError("网络异常"), True])
+    sleep = AsyncMock()
+    monkeypatch.setattr(lucky, "_lucky_tick", callback)
+    monkeypatch.setattr(lucky.asyncio, "sleep", sleep)
+    lucky.start(ctx)
+    await ticker._fns["lucky"]()
+    assert callback.await_count == 2
+    sleep.assert_awaited_once_with(30)
+
+
+async def test_daily_draw_cancellation_does_not_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx = _FakeCtx()
+    ctx.config = {}
+    ctx.schedule_cron = Mock()
+    callback = AsyncMock(side_effect=asyncio.CancelledError)
+    sleep = AsyncMock()
+    monkeypatch.setattr(lucky, "_lucky_tick", callback)
+    monkeypatch.setattr(lucky.asyncio, "sleep", sleep)
+    lucky.start(ctx)
+    with pytest.raises(asyncio.CancelledError):
+        await ticker._fns["lucky"]()
+    callback.assert_awaited_once_with(ctx)
+    sleep.assert_not_awaited()
+    assert ctx.notifications == []

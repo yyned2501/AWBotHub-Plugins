@@ -688,7 +688,7 @@ async def _care_rounds(ctx: object) -> AsyncIterator[float]:
                         traceback.format_exc(),
                     )
                     client.reset_csrf()
-                    yield interval
+                    yield min(interval * 2, 600)
                     continue
 
                 await _care_once(ctx, cfg, client)
@@ -705,12 +705,15 @@ async def _care_rounds(ctx: object) -> AsyncIterator[float]:
                 client.reset_csrf()
                 if cfg.get("horse_notify", True):
                     await ctx.notify(f"🐴 养马轮询异常: {e}", level="warning", count_activity=False)
-                yield interval
+                yield min(interval * 2, 600)
 
 
 def start(ctx: object) -> None:
     """启动养马养护任务。"""
     global _task
+    if not ctx.config.get("horse_enabled", False):
+        ctx.log.info("养马未启用")
+        return
     _task = ctx.create_task(_care_loop(ctx), name="天空游戏养马")
     ctx.log.info("养马已启动")
 

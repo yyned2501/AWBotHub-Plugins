@@ -39,7 +39,7 @@ class FakeCtx:
         self.handlers: list[Callable[..., Any]] = []
         self.edited_handlers: list[Callable[..., Any]] = []
         self.actions: dict[str, Callable[..., Any]] = {}
-        self.crons: list[tuple[str, Callable[..., Any], dict[str, int]]] = []
+        self.crons: list[tuple[str, Callable[..., Any], dict[str, int | str]]] = []
         self.tasks: list[asyncio.Task[Any]] = []
         self.sent: list[tuple[str, str]] = []
         self.notifications: list[tuple[str, dict[str, Any]]] = []
@@ -74,7 +74,7 @@ class FakeCtx:
 
         return register
 
-    def schedule_cron(self, name: str, tick: Callable[..., Any], **params: int) -> None:
+    def schedule_cron(self, name: str, tick: Callable[..., Any], **params: int | str) -> None:
         self.crons.append((name, tick, params))
 
     def create_task(self, coro: Coroutine[Any, Any, Any], **kwargs: Any) -> asyncio.Task[Any]:
@@ -373,13 +373,14 @@ async def test_muse_concurrency_and_action_busy(muse_ctx: Any) -> None:
         assert (await ctx.actions["run_now"]())["message"] == "签到任务已在后台运行，请查看运行日志"
 
 
-async def test_muse_cron_schedule_and_teardown() -> None:
+@pytest.mark.parametrize("interval", range(1, 13))
+async def test_muse_cron_schedule_and_teardown(interval: int) -> None:
     plugin = importlib.import_module("plugins_v2.muse_checkin")
     core = importlib.import_module("plugins_v2.muse_checkin.core")
-    ctx = FakeCtx(checkin_interval_hours=5, checkin_minute=13)
+    ctx = FakeCtx(checkin_interval_hours=interval, checkin_minute=13)
     await plugin.setup(ctx)
     assert [(name, params) for name, _, params in ctx.crons] == [
-        (f"Muse 签到 {hour:02d}:13", {"hour": hour, "minute": 13}) for hour in range(0, 24, 5)
+        ("Muse 自动签到", {"hour": f"*/{interval}", "minute": 13})
     ]
     await core._start_checkin(ctx, "手动")
     await plugin.teardown(ctx)
@@ -456,7 +457,7 @@ def test_muse_manifest_metadata_literal_and_icon() -> None:
     meta = plugin.__plugin__
     for key in ("name", "version", "author", "description", "icon", "tags", "scope", "plugin_api_version"):
         assert entry[key] == meta[key]
-    assert meta["id"] == "muse_checkin" and meta["scope"] == "user" and meta["version"] == "1.0.3"
+    assert meta["id"] == "muse_checkin" and meta["scope"] == "user" and meta["version"] == "1.0.4"
     assert meta["default_enabled"] is False and not meta.get("requirements")
     assert "render_mode" not in meta
     schema = meta["config_schema"]
@@ -471,14 +472,12 @@ def test_muse_manifest_metadata_literal_and_icon() -> None:
 
 
 async def test_muse_bad_numeric_config_falls_back() -> None:
-    """清空/非法数值配置不能让 setup 崩掉；每档 cron 必须是独立回调对象。"""
+    """清空/非法数值配置不能让 setup 崩掉；回退配置仍只注册一个业务 cron。"""
     plugin = importlib.import_module("plugins_v2.muse_checkin")
     core = importlib.import_module("plugins_v2.muse_checkin.core")
     ctx = FakeCtx(auto_checkin=True, checkin_interval_hours="", checkin_minute=None, reply_timeout="abc")
     await plugin.setup(ctx)
-    assert [(name, params) for name, _, params in ctx.crons] == [
-        (f"Muse 签到 {hour:02d}:07", {"hour": hour, "minute": 7}) for hour in range(0, 24, 4)
-    ]
+    assert [(name, params) for name, _, params in ctx.crons] == [("Muse 自动签到", {"hour": "*/4", "minute": 7})]
     assert len({id(tick) for _, tick, _ in ctx.crons}) == len(ctx.crons)
     assert core._muse_number("abc", 45, 0, 600) == 45
     await plugin.teardown(ctx)

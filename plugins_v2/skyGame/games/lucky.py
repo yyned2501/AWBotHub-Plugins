@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 
 from . import ai_review, daily_report, hdsky_auth, ticker
@@ -24,7 +25,6 @@ _KV_LAST_DRAW_DATE = "lucky:last_draw_date"
 _LUCKY_PATH = "/api/portal/lucky"
 _SPIN_PATH = "/api/portal/lucky/spin"
 _DEFAULT_DRAW_TIME = "23:50"
-_TICK_SECONDS = 60
 
 
 def _draw_minutes(cfg: dict) -> int:
@@ -84,11 +84,11 @@ async def draw_free_spins(ctx: object, cfg: dict, client: HdskyClient) -> bool:
     return True
 
 
-async def _lucky_tick(ctx: object) -> None:
-    """每分钟检查：到点且今日未抽 → 开客户端抽掉免费次数。"""
+async def _lucky_tick(ctx: object) -> bool:
+    """每日到点抽掉免费次数；跳过和已处理返回 True，失败返回 False。"""
     cfg = ctx.config
     if not should_draw(cfg, ctx.kv):
-        return
+        return True
     async with HdskyClient(log=ctx.log, cookie_provider=lambda: hdsky_auth.cookie_provider(ctx)) as client:
         if cfg.get("auth_auto_renew", True):
             client.set_renewer(hdsky_auth.renewer_for(ctx))  # 401 时自动续期并重试
@@ -101,22 +101,30 @@ async def _lucky_tick(ctx: object) -> None:
         )
         if await draw_free_spins(ctx, cfg, client):
             ctx.kv.set(_KV_LAST_DRAW_DATE, datetime.datetime.now().strftime("%Y-%m-%d"))
+            return True
+    return False
 
 
 def start(ctx: object) -> None:
-    """启动每日免费抽奖检查循环（60s 一次，幂等由 kv 日期保证）。"""
+    """按配置时刻注册每日免费抽奖，失败有界重试，日期保证幂等。"""
     cfg = ctx.config
     if not bool(cfg.get("lucky_enabled", True)):
         ctx.log.info("幸运轮盘免费抽奖未启用")
         return
 
     async def _tick() -> None:
-        try:
-            await _lucky_tick(ctx)
-        except Exception as e:
-            ctx.log.error("幸运轮盘 tick 异常: %r", e)
+        for attempt in range(3):
+            try:
+                if await _lucky_tick(ctx):
+                    return
+            except Exception as e:
+                ctx.log.error("幸运轮盘抽奖异常: %r", e)
+            if attempt < 2:
+                await asyncio.sleep(30)
+        ctx.log.warning("幸运轮盘：今日自动抽奖连续 3 次失败，停止重试")
 
-    ticker.start(ctx, "lucky", _tick, interval=_TICK_SECONDS, name="天空游戏幸运轮盘")
+    hour, minute = divmod(_draw_minutes(cfg), 60)
+    ticker.start(ctx, "lucky", _tick, interval=86400, cron_hour=hour, cron_minute=minute, name="天空游戏幸运轮盘")
     ctx.log.info(
         "幸运轮盘免费抽奖已启动（每天 %s 后抽掉当日免费次数）",
         str(cfg.get("lucky_draw_time", _DEFAULT_DRAW_TIME) or _DEFAULT_DRAW_TIME),

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import pytest
 
-from plugins_v2.skyGame.games.zhajinhua import gen_zjh_prob, zjh_prob
+from plugins_v2.skyGame.games.zhajinhua import gen_zjh_prob, zhajinhua, zjh_prob
 from plugins_v2.skyGame.games.zhajinhua.zhajinhua import (
     _FOLD_CONFIRM_MAX_RETRIES,
     _TERMINAL_RESEND_MAX,
@@ -74,6 +74,7 @@ from plugins_v2.skyGame.games.zhajinhua.zjh_profile import (
     feed_last_result,
     record_round_raise_freq,
 )
+from tests.test_skygame_tenhalf import _FakeCtx as _StartCtx
 
 
 def _game(*players: dict[str, object], pot: float = 1000, call_bet: float = 100, ante: float = 0) -> dict[str, object]:
@@ -81,6 +82,16 @@ def _game(*players: dict[str, object], pot: float = 1000, call_bet: float = 100,
     if ante > 0:
         game["ante"] = ante
     return game
+
+
+@pytest.mark.parametrize("enabled", [False, True, None])
+def test_zjh_start_respects_enabled(enabled: bool | None) -> None:
+    ctx = _StartCtx()
+    if enabled is not None:
+        ctx.config["zjh_enabled"] = enabled
+    zhajinhua.start(ctx)
+    assert len(ctx.tasks) == int(enabled is not False)
+    zhajinhua.stop(ctx)
 
 
 class _FakeLog:

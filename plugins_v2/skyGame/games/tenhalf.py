@@ -70,7 +70,7 @@ import datetime
 import json
 import math
 import re
-from time import time
+from time import monotonic, time
 
 from . import ai_review, drop_guard, hdsky_auth, ticker
 from .hdsky import HdskyClient, _business_post, request_key, resolve_proxy
@@ -1633,19 +1633,20 @@ async def _once(ctx: object, cfg: dict, client: HdskyClient) -> None:
 
 
 def start(ctx: object) -> None:
-    """启动十点半轮询（ctx.create_task 循环）。
-
-    间隔取启动时配置，改动后重载生效。v1.32.0：从 ctx.schedule 改为
-    ctx.create_task——平台活跃度按 schedule 每次回调计 1 次，5 秒轮询一天会被
-    记 2 万次；养马/炸金花本就用 create_task 循环，这里统一。
-    """
+    """启用时注册十点半轮询，间隔与开关改动需重载生效。"""
     cfg = ctx.config
+    if not cfg.get("tenhalf_enabled", False):
+        ctx.log.info("十点半未启用")
+        return
     interval = float(cfg.get("tenhalf_poll_interval", 5) or 5)
+    backoff_until = 0.0
+    backoff_delay = 0.0
 
     async def _tick() -> None:
         """单次轮询：未启用直接返回；启用则开客户端跑一轮（有限工作）。"""
+        nonlocal backoff_until, backoff_delay
         cfg = ctx.config
-        if not cfg.get("tenhalf_enabled", False):
+        if not cfg.get("tenhalf_enabled", False) or monotonic() < backoff_until:
             return
         # 掉落配额满的暂停逻辑在 _once 内：未参与才停心跳，已报名的局照常打完
         try:
@@ -1660,9 +1661,13 @@ def start(ctx: object) -> None:
                     proxy=resolve_proxy(ctx, cfg),
                 )
                 await _once(ctx, cfg, client)
+            backoff_until = backoff_delay = 0.0
         except Exception as e:
-            ctx.log.error("十点半轮询异常: %r", e)
-            if cfg.get("tenhalf_notify", True):
+            first_failure = backoff_delay == 0
+            backoff_delay = min((backoff_delay or interval) * 2, 60)
+            backoff_until = monotonic() + backoff_delay
+            ctx.log.error("十点半轮询异常，%.0f 秒后重试: %r", backoff_delay, e)
+            if first_failure and cfg.get("tenhalf_notify", True):
                 await _safe_notify(ctx, f"🎲 十点半轮询异常: {e}", level="warning")
 
     ticker.start(ctx, "tenhalf", _tick, interval=interval, name="天空游戏十点半")

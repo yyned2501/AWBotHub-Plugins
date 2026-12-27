@@ -6,11 +6,13 @@ from .core import teardown as _core_teardown
 __plugin__ = {
     "name": "JUAI 自动签到",
     "id": "juai_checkin",
-    "version": "2.0.7",
+    "version": "2.0.8",
     "min_platform_version": "2.0.5.3",
     "author": "Yy",
     "description": "JUAI 自动签到（多账号）：每天分档重试，今日已成功自动跳过；登录 3 次重试，session 缓存 30 天。",
     "changelog": (
+        "v2.0.8 更新：\n"
+        "- 自动签到合并为单个业务命名 cron，保留从零点起每 N 小时的触发时刻与逐账号幂等\n"
         "v2.0.7 更新：\n"
         "- 适配平台 2.0.5.3：每账号实际签到独立上报业务结果，已签到与汇总通知不计数\n"
         "v2.0.6 更新：\n"

@@ -294,17 +294,15 @@ async def _trigger_tick(ctx: object) -> None:
     global _round_task
     cfg = ctx.config
     if not cfg.get("trig_enabled", False):
-        if (ctx.kv.get("trig:phase") or "idle") != "idle":
-            ctx.kv.set("trig:phase", "idle")
+        return
+    groups = _parse_groups(str(cfg.get("target_groups", "") or ""))
+    if not groups or not _in_active_window(cfg):
         return
     _ensure_day(ctx)
     _ensure_hour(ctx)
     if _round_running():
         return
     phase = ctx.kv.get("trig:phase") or "idle"
-    groups = _parse_groups(str(cfg.get("target_groups", "") or ""))
-    if not groups or not _in_active_window(cfg):
-        return
     now = time.time()
     drops = int(ctx.kv.get("trig:drops_this_hour", 0) or 0)
     per_hour = int(ctx.kv.get("trig:drops_per_hour", 0) or 0) or _FALLBACK_DROPS_PER_HOUR
@@ -359,18 +357,21 @@ def register_info_handler(ctx: object) -> None:
 
 
 def start_trigger(ctx: object) -> None:
-    """注册低频触发调度，空 tick 不计业务次数。"""
+    """启用时注册自动触发调度，开关改动需重载生效。"""
     global _round_task
     _round_task = None
+    if not ctx.config.get("trig_enabled", False):
+        ctx.log.info("天空答题自动触发未启用")
+        return
 
     async def _tick() -> None:
         try:
             await _trigger_tick(ctx)
         except Exception as e:
-            ctx.log.error("触发 tick 异常: %r", e)
+            ctx.log.error("天空答题自动触发异常: %r", e)
 
-    ctx.schedule_interval("天空答题触发 tick", _tick, seconds=_TICK_SECONDS)
-    ctx.log.info("触发状态机已启动（低频调度，每 %ds 检查一次）", _TICK_SECONDS)
+    ctx.schedule_interval("天空答题自动触发", _tick, seconds=_TICK_SECONDS)
+    ctx.log.info("天空答题自动触发已启动（每 %ds 检查时段与配额）", _TICK_SECONDS)
 
 
 def stop_trigger(ctx: object) -> None:

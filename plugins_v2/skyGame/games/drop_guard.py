@@ -293,6 +293,10 @@ def start(ctx: object) -> None:
             ctx.log.info("掉落守卫：捕获 bot 私聊消息但未匹配配额行: %s", text[:200])
             await _alert(ctx, "parse_fail", "掉落守卫：捕获 bot 私聊消息但未匹配配额行，请检查 /info 回复格式")
 
+    if not _guard_enabled(ctx):
+        ctx.log.info("掉落守卫未启用，仅保留 /info 回复捕获")
+        return
+
     async def _tick() -> None:
         try:
             await _guard_tick(ctx)

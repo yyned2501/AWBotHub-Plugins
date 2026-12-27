@@ -48,7 +48,7 @@ class _Ctx:
         self.tasks.append(task)
         return task
 
-    def schedule_cron(self, name: str, callback: Any, *, hour: int, minute: int) -> None:
+    def schedule_cron(self, name: str, callback: Any, *, hour: int | str, minute: int) -> None:
         self.schedules.append({"name": name, "callback": callback, "hour": hour, "minute": minute})
 
 
@@ -59,16 +59,17 @@ def test_v2_metadata_keeps_schema_configuration() -> None:
     assert "render_mode" not in __plugin__
     assert __plugin__["requirements"] == ["httpx>=0.27", "beautifulsoup4>=4.12"]
     assert __plugin__["config_schema"]["accounts"]["fields"]["password"]["type"] == "password"
-    assert __plugin__["version"] == "2.0.7"
+    assert __plugin__["version"] == "2.0.8"
     assert __plugin__["min_platform_version"] == "2.0.5.3"
-    assert __plugin__["changelog"].startswith("v2.0.7 更新：\n")
+    assert __plugin__["changelog"].startswith("v2.0.8 更新：\n")
     assert "v2.0.6 更新：\n- 换算系数固定为 500000/USD，不再请求 /api/status" in __plugin__["changelog"]
     assert "v2.0.5 更新：\n- 改用 access token 认证并复用平台代理" in __plugin__["changelog"]
 
 
-async def test_setup_loads_storage_and_registers_native_cron() -> None:
+@pytest.mark.parametrize("interval", range(1, 13))
+async def test_setup_loads_storage_and_registers_native_cron(interval: int) -> None:
     ctx = _Ctx(
-        {"auto_checkin": True, "checkin_interval_hours": 6, "checkin_minute": 7},
+        {"auto_checkin": True, "checkin_interval_hours": interval, "checkin_minute": 7},
         {core.HISTORY_KEY: [{"time": "stored"}]},
     )
 
@@ -76,7 +77,17 @@ async def test_setup_loads_storage_and_registers_native_cron() -> None:
 
     assert core._stored(core.HISTORY_KEY) == [{"time": "stored"}]
     assert "run_now" in ctx.actions
-    assert [(item["hour"], item["minute"]) for item in ctx.schedules] == [(0, 7), (6, 7), (12, 7), (18, 7)]
+    assert [(item["name"], item["hour"], item["minute"]) for item in ctx.schedules] == [
+        ("JUAI 自动签到", f"*/{interval}", 7)
+    ]
+    await core.teardown(ctx)
+
+
+async def test_auto_checkin_disabled_has_no_cron() -> None:
+    ctx = _Ctx({"auto_checkin": False})
+    await core.setup(ctx)
+    assert ctx.schedules == []
+    assert "run_now" in ctx.actions
     await core.teardown(ctx)
 
 

@@ -13,7 +13,7 @@ from typing import Any
 import httpx
 import pytest
 
-from plugins_v2.skyGame.games import hdsky
+from plugins_v2.skyGame.games import hdsky, hdsky_auth
 from plugins_v2.skyGame.games.hdsky import read_portal_session
 from plugins_v2.skyGame.games.hdsky_auth import (
     CookieRenewer,
@@ -23,6 +23,17 @@ from plugins_v2.skyGame.games.hdsky_auth import (
     latest_message_ids,
     write_portal_cookie,
 )
+from tests.test_skygame_tenhalf import _FakeCtx as _StartCtx
+
+
+@pytest.mark.parametrize("enabled", [False, True, None])
+def test_auth_start_respects_enabled(enabled: bool | None) -> None:
+    ctx = _StartCtx()
+    if enabled is not None:
+        ctx.config["auth_auto_renew"] = enabled
+    hdsky_auth.start(ctx)
+    assert len(ctx.tasks) == int(enabled is not False)
+    hdsky_auth.stop(ctx)
 
 
 class FakeLog:

@@ -6,13 +6,41 @@ from __future__ import annotations
 import datetime
 import json
 import time
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from plugins_v2.skyGame.games import horse
 from plugins_v2.skyGame.games.horse import _care_once, _format_feed_table, _format_walk_table, _is_cooldown, _remain_ms
+from tests.test_skygame_tenhalf import _FakeCtx as _StartCtx
 
 # 允许仙草：这些用例验证「允许花仙草」时的补体力/兜底路径；默认关闭见 _DIVINE_OFF 用例
 _DIVINE_ON = {"horse_allow_divine_feed": True}
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_horse_start_respects_enabled(enabled: bool) -> None:
+    ctx = _StartCtx()
+    ctx.config = {"horse_enabled": enabled}
+    horse.start(ctx)
+    assert len(ctx.tasks) == int(enabled)
+    horse.stop(ctx)
+
+
+@pytest.mark.parametrize("interval,delay", [(120, 240), (400, 600)])
+async def test_horse_round_failure_backs_off(monkeypatch: pytest.MonkeyPatch, interval: int, delay: int) -> None:
+    ctx = _StartCtx()
+    ctx.config = {"horse_enabled": True, "auth_auto_renew": False, "horse_poll_interval": interval}
+    client = MagicMock()
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=False)
+    monkeypatch.setattr(horse, "HdskyClient", lambda **kwargs: client)
+    monkeypatch.setattr(horse, "_care_once", AsyncMock(side_effect=OSError("断网")))
+    rounds = horse._care_rounds(ctx)
+    try:
+        assert await anext(rounds) == delay
+    finally:
+        await rounds.aclose()
 
 
 def _now_ms() -> int:

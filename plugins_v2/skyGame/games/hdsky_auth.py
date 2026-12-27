@@ -353,6 +353,9 @@ async def _watchdog_rounds(ctx: Any) -> AsyncIterator[float]:
 def start(ctx: Any) -> None:
     """启动 Cookie 看门狗任务。"""
     global _task
+    if not ctx.config.get("auth_auto_renew", True):
+        ctx.log.info("Cookie 自动续期未启用")
+        return
     _task = ctx.create_task(_watchdog(ctx), name="天空游戏 Cookie 看门狗")
     ctx.log.info("Cookie 自动续期看门狗已启动")
 

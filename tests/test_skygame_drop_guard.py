@@ -340,6 +340,7 @@ async def test_private_parse_failure_and_tick_error_alerts_are_independent(
     ctx.on_message = fake_on_message
     now = [10000.0]
     monkeypatch.setattr(dg.time, "time", lambda: now[0])
+    ticker.stop(ctx, "drop_guard")
     dg.start(ctx)
     message = SimpleNamespace(
         text="回复格式变了",
@@ -354,6 +355,11 @@ async def test_private_parse_failure_and_tick_error_alerts_are_independent(
     assert len(ctx.notifications) == 1
     assert "配额行" in ctx.notifications[0]
     assert sum("未匹配配额行" in msg for _, msg in ctx.log.records) == 2
+
+    if not enabled:
+        assert ctx.schedules == []
+        assert "drop_guard" not in ticker._fns
+        return
 
     async def fake_tick(ctx: object) -> None:
         raise RuntimeError("调度失败")
@@ -398,8 +404,11 @@ class _F:
         return self
 
 
-def test_start_registers_handler_and_zero_arg_tick() -> None:
+@pytest.mark.parametrize("enabled", [False, True])
+def test_start_registers_handler_and_zero_arg_tick(enabled: bool) -> None:
     ctx = _GuardCtx()
+    ctx.config = {"drop_guard_enabled": enabled}
+    ticker.stop(ctx, "drop_guard")
     registered: list[tuple[object, int]] = []
 
     class _Filters:
@@ -424,6 +433,10 @@ def test_start_registers_handler_and_zero_arg_tick() -> None:
     dg.start(ctx)
 
     assert len(registered) == 1
+    if not enabled:
+        assert ctx.schedules == []
+        assert "drop_guard" not in ticker._specs
+        return
     assert len(ctx.schedules) == 1
     assert ctx.schedules[0][1:] == ("cron", {"minute": "*/10", "second": 0})
     assert ctx.tasks == []
@@ -447,7 +460,7 @@ def test_start_cron_minute_follows_interval() -> None:
 
     def _minute_for(cfg_interval: object) -> object:
         ctx = _GuardCtx()
-        ctx.config = {"drop_guard_interval": cfg_interval}
+        ctx.config = {"drop_guard_enabled": True, "drop_guard_interval": cfg_interval}
         ctx.filters = _Filters  # type: ignore[attr-defined]
         ctx.on_message = lambda *a, **kw: lambda fn: fn  # type: ignore[attr-defined]
         dg.start(ctx)

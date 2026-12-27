@@ -10,6 +10,7 @@ import asyncio
 import inspect
 import json
 import time
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 
@@ -220,7 +221,7 @@ _FAIL = {"ok": True, "result": {"ok": False, "message": "银元不足"}}
 def test_start_registers_zero_arg_tick() -> None:
     """2.0.5.3 恢复平台调度，回调零参。"""
     ctx = _FakeCtx()
-    ctx.config = {"tenhalf_poll_interval": 5}
+    ctx.config = {"tenhalf_enabled": True, "tenhalf_poll_interval": 5}
     start(ctx)
     assert len(ctx.schedules) == 1
     assert ctx.schedules[0][1:] == ("interval", {"seconds": 5})
@@ -228,7 +229,87 @@ def test_start_registers_zero_arg_tick() -> None:
     assert ticker._specs["tenhalf"]["interval"] == 5
     fn = ticker._fns["tenhalf"]
     assert len(inspect.signature(fn).parameters) == 0
-    asyncio.run(fn())  # 未启用时零参调用直接返回，不抛异常
+    ctx.config["tenhalf_enabled"] = False
+    asyncio.run(fn())  # 配置关闭后零参调用直接返回，不抛异常
+
+
+def test_tenhalf_disabled_does_not_register() -> None:
+    ctx = _FakeCtx()
+    ticker.stop(ctx, "tenhalf")
+    start(ctx)
+    assert "tenhalf" not in ticker._specs
+    assert ctx.schedules == []
+
+
+async def test_tenhalf_failures_back_off_and_notify_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx = _FakeCtx()
+    ctx.config = {"tenhalf_enabled": True, "auth_auto_renew": False}
+    ctx.notify = AsyncMock()
+    clock = [100.0]
+    monkeypatch.setattr(tenhalf, "monotonic", lambda: clock[0], raising=False)
+    client = MagicMock()
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=False)
+    factory = Mock(return_value=client)
+    once = AsyncMock(side_effect=[OSError("断网"), OSError("仍断网"), None, OSError("再次断网")])
+    monkeypatch.setattr(tenhalf, "HdskyClient", factory)
+    monkeypatch.setattr(tenhalf, "_once", once)
+    start(ctx)
+    fn = ticker._fns["tenhalf"]
+    await fn()
+    for _ in range(3):
+        await fn()
+    assert once.await_count == factory.call_count == 1
+    assert ctx.notify.await_count == 1
+    assert ctx.notify.call_args.kwargs["count_activity"] is False
+    clock[0] = 110
+    await fn()
+    assert once.await_count == 2
+    assert ctx.notify.await_count == 1
+    clock[0] = 129
+    await fn()
+    assert once.await_count == 2
+    clock[0] = 130
+    await fn()  # 成功清除失败状态
+    clock[0] = 135
+    await fn()
+    assert once.await_count == 4
+    assert ctx.notify.await_count == 2
+
+
+async def test_tenhalf_backoff_is_capped(monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx = _FakeCtx()
+    ctx.config = {"tenhalf_enabled": True, "tenhalf_notify": False}
+    clock = [100.0]
+    monkeypatch.setattr(tenhalf, "monotonic", lambda: clock[0])
+    factory = Mock(side_effect=OSError("断网"))
+    monkeypatch.setattr(tenhalf, "HdskyClient", factory)
+    start(ctx)
+    fn = ticker._fns["tenhalf"]
+    await fn()
+    for attempt, delay in enumerate([10, 20, 40, 60, 60], start=2):
+        clock[0] += delay - 1
+        await fn()
+        assert factory.call_count == attempt - 1
+        clock[0] += 1
+        await fn()
+        assert factory.call_count == attempt
+    assert ctx.notifications == []
+
+
+async def test_tenhalf_backoff_is_instance_local(monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx = _FakeCtx()
+    ctx.config = {"tenhalf_enabled": True}
+    factory = Mock(side_effect=OSError("断网"))
+    monkeypatch.setattr(tenhalf, "HdskyClient", factory)
+    start(ctx)
+    first = ticker._fns["tenhalf"]
+    await first()
+    other = _FakeCtx()
+    other.config = {"tenhalf_enabled": True}
+    start(other)
+    await ticker._fns["tenhalf"]()
+    assert factory.call_count == 2
 
 
 # ── 纯函数：下注额夹取 / 爆牌概率 / 决策 / 阈值微调 ──

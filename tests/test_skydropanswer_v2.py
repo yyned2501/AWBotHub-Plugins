@@ -11,6 +11,9 @@ import asyncio
 import types
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
+
+import pytest
 
 from plugins_v2 import skyDropAnswer
 from plugins_v2.skyDropAnswer import answer as answer_mod
@@ -286,17 +289,35 @@ async def test_setup_survives_v2_runtime(tmp_path: Path) -> None:
     await skyDropAnswer.teardown(ctx)
 
 
-async def test_start_trigger_registers_platform_schedule() -> None:
-    """2.0.5.3 空 tick 不计次，恢复任务卡片可见。"""
-    ctx = _V2Ctx(config={"trig_enabled": False})
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_start_trigger_registers_platform_schedule(enabled: bool) -> None:
+    """自动触发仅启用时注册，私聊回复捕获始终保留。"""
+    ctx = _V2Ctx(config={"trig_enabled": enabled})
+    trigger_mod.register_info_handler(ctx)
     trigger_mod.start_trigger(ctx)
+    assert len(ctx.handlers) == 1
+    if not enabled:
+        assert ctx.scheduled == []
+        return
     assert len(ctx.scheduled) == 1
     name, callback, kwargs = ctx.scheduled[0]
-    assert name == "天空答题触发 tick"
+    assert name == "天空答题自动触发"
     assert kwargs == {"seconds": 60}
     ctx.kv = _SyncKV()
     await callback()
     trigger_mod.stop_trigger(ctx)
+
+
+@pytest.mark.parametrize("enabled,groups,in_window", [(False, "-123", True), (True, "", True), (True, "-123", False)])
+async def test_trigger_idle_does_not_read_or_write_kv(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool, groups: str, in_window: bool
+) -> None:
+    ctx = _V2Ctx(config={"trig_enabled": enabled, "target_groups": groups})
+    ctx.kv = Mock()
+    monkeypatch.setattr(trigger_mod, "_in_active_window", lambda cfg: in_window)
+    await trigger_mod._trigger_tick(ctx)
+    assert ctx.kv.mock_calls == []
+    assert ctx.notifications == []
 
 
 async def test_reward_handler_filters_counts_and_clicks() -> None:

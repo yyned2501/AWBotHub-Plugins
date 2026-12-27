@@ -19,12 +19,17 @@ def start(
     interval: float,
     align_minutes: int | None = None,
     name: str = "",
+    cron_hour: int | None = None,
+    cron_minute: int = 0,
 ) -> None:
     """注册平台 interval/cron；停用和重载时由平台移除调度。"""
     label = name or key
     _fns[key] = fn
     _specs[key] = {"interval": interval, "align_minutes": align_minutes, "name": label}
-    if align_minutes:
+    if cron_hour is not None:
+        _specs[key].update(cron_hour=cron_hour, cron_minute=cron_minute)
+        ctx.schedule_cron(label, fn, hour=cron_hour, minute=cron_minute, second=0)
+    elif align_minutes:
         if 60 % align_minutes:
 
             async def _aligned_tick() -> None:

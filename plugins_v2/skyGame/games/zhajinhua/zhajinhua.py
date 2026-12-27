@@ -915,6 +915,9 @@ async def _poll_rounds(ctx: object) -> AsyncIterator[float]:
 def start(ctx: object) -> None:
     """启动炸金花轮询任务。"""
     global _poll_task
+    if not ctx.config.get("zjh_enabled", True):
+        ctx.log.info("炸金花未启用")
+        return
     _poll_task = ctx.create_task(_poll_loop(ctx), name="天空游戏炸金花")
     ctx.log.info("炸金花已启动")
 

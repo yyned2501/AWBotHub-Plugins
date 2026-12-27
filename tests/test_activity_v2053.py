@@ -27,11 +27,14 @@ def test_ticker_registers_platform_jobs_without_background_loop() -> None:
 
 
 async def test_trigger_registers_interval_and_disabled_tick_is_idle() -> None:
-    ctx = SimpleNamespace(config={}, log=Mock(), schedule_interval=Mock(), create_task=Mock(), record_activity=Mock())
+    ctx = SimpleNamespace(
+        config={"trig_enabled": True}, log=Mock(), schedule_interval=Mock(), create_task=Mock(), record_activity=Mock()
+    )
     trigger.start_trigger(ctx)
     name, callback = ctx.schedule_interval.call_args.args
-    assert name == "天空答题触发 tick"
+    assert name == "天空答题自动触发"
     assert ctx.schedule_interval.call_args.kwargs == {"seconds": 60}
+    ctx.config["trig_enabled"] = False
     await callback()
     ctx.record_activity.assert_not_called()
     ctx.create_task.assert_not_called()
