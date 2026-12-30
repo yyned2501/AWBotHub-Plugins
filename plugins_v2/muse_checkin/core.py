@@ -90,6 +90,25 @@ def _muse_bot(ctx: Any) -> str:
     return str(ctx.config.get("bot", "MusePromoteBot") or "MusePromoteBot").strip().lstrip("@")
 
 
+# 与 config_schema 的 default 保持一致：平台表单只回显已落盘的键，缺键会让开关显示为关，
+# 而后端按代码默认值运行（实测 auto_checkin 缺失时开关显示关、插件照样定时签到）。
+_MUSE_DEFAULTS: dict[str, Any] = {
+    "auto_checkin": True,
+    "notify": True,
+    "bot": "MusePromoteBot",
+    "checkin_interval_hours": 4,
+    "checkin_minute": 7,
+    "reply_timeout": 45,
+}
+
+
+def _muse_materialize_defaults(ctx: Any) -> None:
+    """把缺失的配置默认值落盘，保证界面开关与插件实际行为一致。"""
+    missing = {key: value for key, value in _MUSE_DEFAULTS.items() if ctx.config.get(key) is None}
+    if missing:
+        ctx.update_config(missing)
+
+
 async def _muse_send_start(ctx: Any) -> None:
     """依次尝试 user → user.raw → bot.raw，每个通道先 send 再 send_message。"""
     user = getattr(ctx, "user", None)
@@ -213,6 +232,7 @@ async def setup(ctx: Any) -> None:
     global _run_lock
     _run_lock = asyncio.Lock()
     await ctx.kv.set("state", {})  # 热重载后的旧会话无法续接，完成标记和历史保留
+    _muse_materialize_defaults(ctx)
 
     @ctx.on_message()
     async def _on_muse_message(*args: Any, **kwargs: Any) -> None:

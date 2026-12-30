@@ -10,11 +10,13 @@ from .core import teardown as _core_teardown
 __plugin__ = {
     "name": "Muse 自动签到",
     "id": "muse_checkin",
-    "version": "1.0.4",
+    "version": "1.0.5",
     "min_platform_version": "2.0.5.3",
     "author": "Yy",
     "description": "定时私聊 @MusePromoteBot 发 /start，自动点击主菜单「📅 每日签到」按钮并解析结果。",
     "changelog": (
+        "v1.0.5 更新：\n"
+        "- 启动时把缺失的配置默认值落盘，修复界面「启用自动签到」开关显示为关、后台却照常定时签到\n"
         "v1.0.4 更新：\n"
         "- 自动签到合并为单个业务命名 cron，保留从零点起每 N 小时的触发时刻与每日幂等\n"
         "v1.0.3 更新：\n"

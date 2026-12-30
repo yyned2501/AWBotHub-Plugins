@@ -457,7 +457,7 @@ def test_muse_manifest_metadata_literal_and_icon() -> None:
     meta = plugin.__plugin__
     for key in ("name", "version", "author", "description", "icon", "tags", "scope", "plugin_api_version"):
         assert entry[key] == meta[key]
-    assert meta["id"] == "muse_checkin" and meta["scope"] == "user" and meta["version"] == "1.0.4"
+    assert meta["id"] == "muse_checkin" and meta["scope"] == "user" and meta["version"] == "1.0.5"
     assert meta["default_enabled"] is False and not meta.get("requirements")
     assert "render_mode" not in meta
     schema = meta["config_schema"]
@@ -545,3 +545,17 @@ async def test_muse_english_already_and_gate(muse_ctx: Any) -> None:
     await ctx.edited_handlers[0](SimpleNamespace(message=already, is_private=True))
     assert ctx.kv.data["state"] == {}
     assert ctx.kv.data["done"]["result"]["level"] == "warning"
+
+
+async def test_muse_setup_materializes_missing_defaults() -> None:
+    """缺键的开关必须落盘默认值：平台表单只回显已存键，缺键会显示为关。"""
+    core = importlib.import_module("plugins_v2.muse_checkin.core")
+    ctx = FakeCtx(checkin_interval_hours=2, checkin_minute=6, reply_timeout=60)
+    await core.setup(ctx)
+    try:
+        assert ctx.config["auto_checkin"] is True
+        assert ctx.config["notify"] is True
+        assert ctx.config["bot"] == "MusePromoteBot"
+        assert ctx.config["checkin_interval_hours"] == 2  # 已有值不被覆盖
+    finally:
+        await core.teardown(ctx)
